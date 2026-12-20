@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>鼠疫 2 · Twitch 导演台</title><link rel="stylesheet" href="/app.css">
+<main><header><b>V2　/　TWITCH DIRECTOR</b><h1>鼠疫 2　导演台</h1><div id="signal"></div></header>
+<nav><button id="dash">现场</button><button id="words">关键词典</button><button id="prefs">服务设置</button><button id="reload">重新加载</button></nav>
+<div id="notice" role="alert"></div>
+<section id="show">
+<article><h2>游戏连接</h2><div id="stats"></div><h3>手动投票</h3><div id="votes"></div><p id="hp"></p><pre id="ocr"></pre></article>
+<article><h2>配对游戏机</h2><p id="address"></p><code id="pin"></code><p><button id="pair">生成 120 秒配对码</button><button id="revoke">撤销配对</button></p><b id="code"></b></article>
+<article><h2>最近决策</h2><div id="log"></div></article>
+</section>
+<section hidden id="dict"><article><h2 id="editor">新词条</h2>
+<input id="name" placeholder="名称" maxlength="64"><select id="polarity"><option value="good">有利</option><option value="bad">不利</option></select>
+<input id="weight" type="number" min="1" max="10" value="3"><label><input id="enabled" type="checkbox" checked>启用</label>
+<input id="note" placeholder="备注" maxlength="256"><button id="save">保存</button><button id="clear">清空</button><p>
+<input id="test" placeholder="输入测试文本"><button id="preview">预览评分</button></p><pre id="result"></pre></article>
+<article><input id="filter" placeholder="查找名称或备注"><select id="scope"><option value="">全部</option><option value="custom">自定义</option><option value="builtin">内置</option><option value="off">已禁用</option></select><div id="table"></div></article></section>
+<section hidden id="settings"><article><h2>导演策略与监听</h2><div id="fields"></div><p>管理页固定 127.0.0.1:8766。游戏使用 443 和 6667。更改地址或端口需单独应用，可能断开 IRC。</p>
+<button id="config">保存设置</button><button id="apply">应用监听变更</button></article>
+<article><h2>可选纯文本模型</h2><p>先保存 HTTPS 地址，再保存密钥。变更地址会清除旧密钥。只发送文字及血量摘要，可能产生费用。</p><input type="password" id="secret" autocomplete="off"><button id="key">保存密钥</button><button id="erase">删除密钥</button></article></section></main><script src="/app.js"></script></html>

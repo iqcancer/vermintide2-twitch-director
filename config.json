@@ -1,0 +1,27 @@
+{
+  "server": {
+    "bind_host": "0.0.0.0",
+    "advertised_ip": "192.168.50.207",
+    "api_port": 443,
+    "irc_port": 6667,
+    "control_port": 8765,
+    "vote_repeat": 1,
+    "mock_user_id": "420",
+    "mock_login": "rat"
+  },
+  "director": {
+    "enabled": true,
+    "personality": "mischievous",
+    "vote_cooldown_sec": 12.0,
+    "decide_delay_sec": 0.4,
+    "min_options": 2,
+    "llm": {
+      "enabled": false,
+      "base_url": "",
+      "api_key": "",
+      "model": "",
+      "timeout_sec": 5.0
+    }
+  },
+  "notes": "把 advertised_ip 改成游戏机能访问到本机的局域网 IP；如本机防火墙拦住了 443/6667/8765，可参考 setup_server_firewall.ps1。"
+}

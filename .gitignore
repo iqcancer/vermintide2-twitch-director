@@ -1,0 +1,33 @@
+# Generated certificates & private keys (NEVER commit)
+certs/
+*.key
+*.pem
+*.crt
+*.pfx
+*.p12
+identity.json
+state.json
+state.bak
+
+# Python virtualenvs, caches & build artifacts
+.venv*/
+v2/.venv-server/
+__pycache__/
+*.py[cod]
+*.spec
+v2/build/
+v2/dist/
+v2/release_bundle/
+
+# .NET build outputs
+v2/client/bin/
+v2/client/obj/
+
+# Packaged binaries & archives (attach to GitHub Releases instead)
+*.exe
+*.rar
+*.zip
+
+# Local preview screenshots & logs
+*preview*.png
+*.log

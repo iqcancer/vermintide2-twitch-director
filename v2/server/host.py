@@ -1,0 +1,533 @@
+import asyncio, base64, copy, difflib, hashlib, io, json, random, re, secrets, time, unicodedata
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from aiohttp import web
+from PIL import Image
+from director import DirectorEngine, parse_vote_options, classify_option, summarize_hp
+from ocr_worker import WindowsOcrWorker
+from state import Store, identity, BASE, protect, reveal
+
+BODY=b'{"data":[{"id":"420","login":"rat","user_login":"rat"}]}'
+TAGS = ['#A','#B','#C','#D','#E']
+NET = ('bind_ip','api_port','irc_port','ingest_port')
+
+@dataclass
+class Candidate:
+    options: list
+    sig: str
+    hp: dict | None
+    start: float
+    epoch: int
+
+    @property
+    def quality(self):
+        lengths = [len(o.text.strip()) for o in self.options]
+        return sum(n > 0 for n in lengths), sum(lengths)
+
+    @property
+    def complete(self):
+        return all(o.text.strip() for o in self.options)
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def duplicate(a,b):
+    def chars(s):
+        return {c for c in re.sub(r'#[A-E]:?|\|','',s) if not c.isspace() and not unicodedata.category(c).startswith('P')}
+    x,y = chars(a),chars(b)
+    return a==b or difflib.SequenceMatcher(None,a,b).ratio()>=.72 or len(x&y)/max(1,len(x|y))>=.70
+
+def checked_png(data):
+    with Image.open(io.BytesIO(data),formats=['PNG']) as im:
+        if max(im.size)>4096 or im.width*im.height>4000000:
+            raise ValueError('PNG 过大')
+        im.verify()
+
+@web.middleware
+async def errors(req,handler):
+    try:
+        if req.headers.get('Content-Encoding','identity')!='identity':
+            raise web.HTTPUnsupportedMediaType()
+        r=await handler(req)
+    except web.HTTPException as e:
+        r=web.json_response({'message':e.reason},status=e.status)
+    except FileExistsError as e:
+        r=web.json_response({'message':str(e)},status=409)
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError):
+        r=web.json_response({'message':'输入或数据格式无效，请检查范围与必填项'},status=422)
+    except Exception:
+        r=web.json_response({'message':'处理失败，请检查本机配置与磁盘'},status=500)
+    r.headers.update({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+                      'Content-Security-Policy':"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"})
+    return r
+
+async def body(req):
+    if not req.can_read_body:
+        return {}
+    if req.content_type!='application/json':
+        raise web.HTTPUnsupportedMediaType()
+    data=await req.json()
+    if not isinstance(data,dict):
+        raise ValueError()
+    return data
+
+class Host:
+    def __init__(self,folder,ip,isolated=False):
+        folder.mkdir(exist_ok=True,parents=True)
+        self.db=Store(folder,ip)
+        self.tls,self.der,self.pin=identity(folder)
+        self.isolated=isolated
+        self.boot=secrets.token_hex(12)
+        self.session=secrets.token_hex(12)
+        self.seq=-1
+        self.clients={}
+        self.joined=set()
+        self.rat=self.frames=self.http_ok=0
+        self.epoch=0
+        self.clock=time.monotonic
+        self.last_time=-1e10
+        self.sig=self.current=self.text=self.error=self.ocr_error=''
+        self.hp='尚未收到血条'
+        self.history=deque(maxlen=30)
+        self.commands=deque(maxlen=64)
+        self.engine=DirectorEngine()
+        self.ocr=WindowsOcrWorker()
+        self.ready=False
+        self.jobs=asyncio.Queue(1)
+        self.listeners={}
+        self.live={}
+        self.sessions={}
+        self.codes={}
+        self.paircode=''
+        self.expire=self.tries=self.beat=0
+        self.received=deque()
+        self.clients_ip=''
+        self.applying=asyncio.Lock()
+        self.voting=asyncio.Lock()
+        self.admin_port=0 if isolated else 8766
+
+    def clear_pending(self):
+        self.pending_since=None
+        self.best=None
+        self.previous_sig=None
+
+    @property
+    def epoch(self):
+        return self._epoch
+
+    @epoch.setter
+    def epoch(self,value):
+        self._epoch=value
+        self.clear_pending()
+        self.current=''
+        self.current_options=[]
+
+    def make_ticket(self):
+        k=secrets.token_urlsafe(32)
+        self.codes={k:time.monotonic()+60}
+        return f'http://127.0.0.1:{self.admin_port}/#{k}'
+
+    async def start(self):
+        self.loop=asyncio.get_running_loop()
+        self.admin,self.admin_port=await self.site(self.manage,'127.0.0.1',self.admin_port,None)
+        self.origin=f'http://127.0.0.1:{self.admin_port}'
+        self.worker=asyncio.create_task(self.consume())
+        await self.apply()
+
+    async def site(self,handler,ip,port,ctx):
+        app=web.Application(middlewares=[errors],client_max_size=4*1024**2 if ctx else 65536)
+        app.router.add_route('*','/{rest:.*}',handler)
+        runner=web.AppRunner(app,access_log=None,shutdown_timeout=1,keepalive_timeout=8,auto_decompress=False)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner,ip,port,ssl_context=ctx).start()
+        except Exception:
+            await runner.cleanup()
+            raise
+        return runner,runner.addresses[0][1]
+
+    async def bind(self,key,ip,port):
+        if self.isolated:
+            ip,port='127.0.0.1',0
+        if key=='ingest_port':
+            listener,port=await self.site(self.ingest,ip,port,self.tls)
+        else:
+            opts=dict(ssl=self.tls,ssl_handshake_timeout=4) if key=='api_port' else {}
+            listener=await asyncio.start_server(self.helix if opts else self.irc,ip,port,limit=16384,**opts)
+            port=listener.sockets[0].getsockname()[1]
+        self.listeners[key]=listener
+        self.live[key]=(ip,port)
+
+    async def unbind(self,key):
+        item=self.listeners.pop(key,None)
+        self.live.pop(key,None)
+        if not item:
+            return
+        if key=='ingest_port':
+            await item.cleanup()
+        else:
+            item.close()
+            if key=='irc_port':
+                for w in list(self.clients):
+                    w.close()
+            await item.wait_closed()
+
+    async def apply(self):
+        cfg=self.db.cfg
+        self.error=''
+        for k in NET[1:]:
+            old=self.live.get(k)
+            if old==(cfg['bind_ip'],cfg[k]):
+                continue
+            await self.unbind(k)
+            try:
+                await self.bind(k,cfg['bind_ip'],cfg[k])
+            except OSError as e:
+                self.error+=f"{k} 绑定失败 {e}。"
+                if old:
+                    try:
+                        await self.bind(k,*old)
+                    except OSError:
+                        self.error+='旧端口也不可用。'
+
+    async def close(self):
+        self.epoch+=1
+        self.worker.cancel()
+        await asyncio.gather(self.worker,return_exceptions=True)
+        await self.admin.cleanup()
+        for k in list(self.listeners):
+            await self.unbind(k)
+        await asyncio.to_thread(self.ocr.close)
+
+    async def helix(self,r,w):
+        try:
+            header=await asyncio.wait_for(r.readuntil(b'\r\n\r\n'),3)
+            if re.match(rb'GET /helix/(users|streams)(\?[^ \r\n]*)? HTTP/1\.[01]\r\n',header):
+                w.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: '+str(len(BODY)).encode()+b'\r\n\r\n'+BODY)
+                await w.drain()
+                self.http_ok+=1
+            else:
+                w.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                await w.drain()
+        except (OSError,TimeoutError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+            pass
+        finally:
+            w.close()
+
+    async def irc(self,r,w):
+        if len(self.clients)>=8:
+            w.close()
+            return
+        self.clients[w]='#rat'
+        try:
+            while line:=await r.readline():
+                msg=line.decode('utf8','ignore').strip()
+                if msg.upper().startswith('PING'):
+                    w.write(('PONG'+msg[4:]+'\r\n').encode())
+                    await asyncio.wait_for(w.drain(),2)
+                elif m:=re.match(r'JOIN\s+(#[A-Za-z0-9_]{1,64})',msg,re.I):
+                    self.clients[w]=m[1]
+                    self.joined.add(w)
+                    self.epoch+=1
+        except (OSError,ValueError,TimeoutError):
+            pass
+        finally:
+            self.epoch+=1
+            self.clients.pop(w,None)
+            self.joined.discard(w)
+            w.close()
+
+    def targets(self):
+        return [(w,c) for w,c in self.clients.items() if not w.is_closing() and
+                (not self.clients_ip or w.get_extra_info('peername')[0]==self.clients_ip)]
+
+    async def vote(self,tag,source,reason,sig,options=None):
+        async with self.voting:
+            return await self._send(tag,source,reason,sig,options)
+
+    async def _send(self,tag,source,reason,sig,options):
+        if tag not in TAGS:
+            raise ValueError()
+        details=options if options is not None else self.current_options
+        self.epoch+=1
+        targets=self.targets()
+        if not targets:
+            return 0
+        self.last_time=self.clock()
+        self.sig=sig
+        sent=0
+        for w,c in targets:
+            try:
+                for _ in range(self.db.cfg['vote_repeat']):
+                    n=self.rat
+                    self.rat=(n+1)%51
+                    w.write(f':Rat{n}!rat{n}@user.tmi.twitch.tv PRIVMSG {c} :{tag}\r\n'.encode())
+                await asyncio.wait_for(w.drain(),1)
+                sent+=1
+            except (TimeoutError,OSError):
+                w.close()
+        if sent and options:
+            self.engine._record_outcome(tag,options)
+        self.history.appendleft(dict(time=time.strftime('%H:%M:%S'),choice=tag,source=source,reason=reason,
+                                     options=[dict(tag=o.tag,text=o.text,score=o.score,kind=o.kind) for o in details],
+                                     delivered=sent,revision=self.db.doc['revision']))
+        return sent
+
+    def options(self,lines,text,img_w=0,img_h=0):
+        return [classify_option(o.tag,o.text,*self.db.index) for o in parse_vote_options(lines,text,img_w,img_h)]
+
+    def allowed(self,candidate):
+        c=self.db.cfg
+        now=self.clock()
+        delta=now-self.last_time
+        cooldown=c['vote_cooldown_sec']
+        return (candidate.epoch==self.epoch and now-candidate.start<8 and
+                c['enabled'] and bool(self.targets()) and delta>=cooldown and
+                not (delta<max(cooldown*3,40) and self.sig and duplicate(candidate.sig,self.sig)))
+
+    def deadline(self):
+        if self.best is None:
+            return None
+        return self.pending_since + (1.2 if self.best.complete else 2.2)
+
+    async def decide(self,lines,text,hp,start,epoch,img_w=0,img_h=0):
+        if epoch!=self.epoch:
+            return
+        self.text=text[:1500]
+        opts=self.options(lines,text,img_w,img_h)
+        if len(opts)<self.db.cfg['min_options']:
+            self.previous_sig=None
+            if not self.db.cfg['enabled'] or not self.targets() or self.clock()-self.last_time<self.db.cfg['vote_cooldown_sec']:
+                self.clear_pending()
+            return
+        sig='|'.join(o.tag+':'+o.text for o in opts)
+        item=Candidate(opts,sig,hp,start,epoch)
+        self.current,self.current_options=sig,opts
+        if not self.allowed(item):
+            self.clear_pending()
+            return
+        now=self.clock()
+        if self.best is None:
+            self.pending_since=now
+        if self.best is None or item.quality>=self.best.quality:
+            self.best=item
+        stable=item.complete and sig==self.previous_sig
+        self.previous_sig=sig
+        if stable:
+            await self.commit_candidate(item)
+        elif now>=self.deadline():
+            await self.commit_candidate(self.best)
+
+    async def commit_candidate(self,item):
+        self.clear_pending()
+        if not self.allowed(item):
+            return
+        opts,hp=item.options,item.hp
+        c=self.db.cfg
+        engine=copy.deepcopy(self.engine)
+        engine.personality=c['personality']
+        key=self.db.doc['secret']
+        if c['llm_enabled'] and key:
+            engine.llm_cfg=dict(enabled=True,model=c['model'],api_key=reveal(key).decode(),
+                                timeout_sec=c['timeout_sec'],base_url=c['base_url'])
+        try:
+            d=await asyncio.wait_for(asyncio.to_thread(engine.decide,opts,hp),min(5,c['timeout_sec']))
+        except TimeoutError:
+            d=DirectorEngine(c['personality']).decide(opts,hp)
+        if self.allowed(item) and not self.voting.locked():
+            await self.vote(d.choice,d.source,d.reason+' '+d.comment,item.sig,opts)
+
+    async def consume(self):
+        while True:
+            try:
+                if not self.ready:
+                    await asyncio.to_thread(self.ocr.start)
+                    self.ready=True
+                    self.ocr_error=''
+                # Keep OCR and timeouts on one consumer. A static HUD may never
+                # trigger a second PNG, so the deadline must also wake an idle queue.
+                deadline=self.deadline()
+                if deadline is None:
+                    job=await self.jobs.get()
+                else:
+                    try:
+                        job=await asyncio.wait_for(self.jobs.get(),max(0,deadline-self.clock()))
+                    except TimeoutError:
+                        if self.best is not None:
+                            await self.commit_candidate(self.best)
+                        continue
+                png,hp,start,epoch=job
+                if time.monotonic()-start>8 or epoch!=self.epoch:
+                    continue
+                result=await asyncio.to_thread(self.ocr.recognize_bytes,png)
+                if not result.get('ok'):
+                    raise ValueError('识别失败')
+                if self.ocr.language.lower().startswith('zh'):
+                    await self.decide(result['lines'],result['text'],hp,start,epoch,
+                                      result.get('width',0),result.get('height',0))
+                else:
+                    self.ocr_error='请安装中文 OCR 语言包，自动投票已暂停'
+            except Exception as e:
+                self.clear_pending()
+                self.ready=False
+                self.ocr_error='OCR 暂停，正在重试 '+str(e)[:120]
+                await asyncio.to_thread(self.ocr.close)
+                await asyncio.sleep(5)
+
+    def summary(self):
+        return dict(boot_id=self.boot,session_id=self.session,seq=self.seq,
+                    irc=[c for w,c in self.targets() if w in self.joined],
+                    error=self.error or self.ocr_error,decision=self.history[0] if self.history else None)
+
+    async def ingest(self,r):
+        p,m=r.path,r.method
+        now=time.monotonic()
+        if m=='GET' and p=='/api/ca.crt':
+            return web.Response(body=self.der,content_type='application/pkix-cert')
+        if m=='POST' and p=='/api/v2/pair':
+            data=await body(r)
+            if self.expire<now or self.tries>=5 or not self.paircode:
+                raise web.HTTPForbidden()
+            self.tries+=1
+            if not secrets.compare_digest(str(data.get('code','')),self.paircode):
+                raise web.HTTPForbidden(reason='配对码不正确')
+            token=secrets.token_urlsafe(32)
+            self.db.change(lambda d:d.update(token=digest(token)))
+            self.paircode=''
+            self.epoch+=1
+            self.session=secrets.token_hex(12)
+            self.seq=-1
+            self.clients_ip=r.remote
+            return web.json_response(dict(token=token,**self.summary()))
+        auth=r.headers.get('Authorization','')
+        if not auth.startswith('Bearer ') or not secrets.compare_digest(digest(auth[7:]),self.db.doc['token']):
+            raise web.HTTPUnauthorized(reason='请重新配对')
+        if m=='GET' and p=='/api/v2/session':
+            self.clients_ip=r.remote
+            return web.json_response(self.summary())
+        if m!='POST' or p!='/api/v2/frame':
+            raise web.HTTPNotFound()
+        while self.received and now-self.received[0]>1:
+            self.received.popleft()
+        if len(self.received)>=8:
+            raise web.HTTPTooManyRequests()
+        self.received.append(now)
+        data=await body(r)
+        seq=data['seq']
+        if data['session_id']!=self.session or type(seq)!=int or seq<=self.seq:
+            raise web.HTTPConflict()
+        if data.get('paused'):
+            self.epoch+=1
+        else:
+            hp=data['hp_stats']
+            bars=hp['bars']
+            if len(bars)!=4 or not all(type(b['ratio']) in (int,float) and 0<=b['ratio']<=1 and type(b['down'])==bool for b in bars):
+                raise ValueError()
+            self.hp=summarize_hp(hp)[2]
+            if data.get('image_b64'):
+                if data.get('ext')!='.png':
+                    raise ValueError()
+                png=base64.b64decode(data['image_b64'],validate=True)
+                checked_png(png)
+                if self.jobs.full():
+                    self.jobs.get_nowait()
+                self.jobs.put_nowait((png,hp,now,self.epoch))
+                self.frames+=1
+        self.seq=seq
+        self.beat=now
+        return web.json_response(self.summary(),status=202)
+
+    async def manage(self,r):
+        m,p=r.method,r.path
+        now=time.monotonic()
+        if 'http://'+r.host!=self.origin or (m!='GET' and r.headers.get('Origin')!=self.origin):
+            raise web.HTTPForbidden()
+        if m=='GET' and p in ['/','/app.js','/app.css']:
+            file=Path(__file__).with_name('index.html' if p=='/' else p[1:])
+            return web.Response(text=file.read_text('utf8'),content_type={'/':'text/html','/app.js':'application/javascript','/app.css':'text/css'}[p])
+        if m=='POST' and p=='/login':
+            if self.codes.pop((await body(r)).get('ticket',''),0)<now:
+                raise web.HTTPForbidden()
+            session=secrets.token_urlsafe(32)
+            self.sessions[session]=now+86400
+            result=web.json_response({'ok':True})
+            result.set_cookie('director',session,httponly=True,samesite='Strict')
+            return result
+        if self.sessions.get(r.cookies.get('director',''),0)<now or r.headers.get('X-Director')!='1':
+            raise web.HTTPUnauthorized()
+        if not p.startswith('/api/v2/'):
+            raise web.HTTPNotFound()
+        p=p[8:]
+        d=self.db
+        def ok(data,status=200):
+            return web.json_response(dict(**data,revision=d.doc['revision']),status=status,headers={'ETag':f'"{d.doc["revision"]}"'})
+        if m=='GET':
+            if p=='status':
+                return ok(dict(**self.summary(),live=self.live,pin=self.pin,http=self.http_ok,language=self.ocr.language,
+                               frames=self.frames,hp=self.hp,text=self.text,history=list(self.history),warning=d.warning,
+                               paired=bool(d.doc['token']),age=round(now-self.beat) if self.beat else None))
+            if p=='config':
+                return ok(dict(config=d.cfg,has_key=bool(d.doc['secret']),live=self.live))
+            if p=='keywords':
+                terms=[t for t in d.doc['terms'].values() if r.query.get('q','').lower() in t['name'].lower()
+                       and r.query.get('source',t['source'])==t['source']
+                       and r.query.get('enabled',str(t['enabled']).lower())==str(t['enabled']).lower()]
+                return ok(dict(items=terms,hidden=[v for k,v in BASE.items() if k not in d.doc['terms']]))
+            if p.startswith('keywords/'):
+                return ok(dict(item=d.doc['terms'][p.split('/')[1]]))
+            raise web.HTTPNotFound()
+        b=await body(r)
+        if m=='POST':
+            if p=='pairings':
+                self.paircode=f'{secrets.randbelow(10**8):08d}'
+                self.expire=now+120
+                self.tries=0
+                return ok(dict(code=self.paircode))
+            if p=='simulate':
+                if b.get('send'):
+                    raise ValueError()
+                opts=self.options(None,b['text'])
+                return ok(dict(decision=vars(DirectorEngine(d.cfg['personality']).decide(opts,b.get('hp_stats')))))
+            if p=='keywords/preview':
+                return ok(dict(result=d.terms('PATCH' if b.get('id') else 'POST',b.get('id'),b.get('draft',{}),b['text'])))
+            if p=='vote':
+                key=r.headers.get('Idempotency-Key')
+                if key and key in self.commands:
+                    raise web.HTTPConflict()
+                if key:
+                    self.commands.append(key)
+                if not await self.vote(b['vote'],'manual','手动投票',self.current):
+                    raise web.HTTPConflict(reason='游戏未连接或写入失败')
+                return ok(dict(delivered=self.history[0]['delivered']))
+        if not r.headers.get('If-Match'):
+            raise web.HTTPPreconditionRequired()
+        if r.headers['If-Match']!=f'"{d.doc["revision"]}"':
+            raise web.HTTPPreconditionFailed(reason='版本已更新，请重新加载')
+        result={}
+        if p=='config' and m=='PATCH':
+            d.config(b)
+        elif p=='listeners/apply' and m=='POST' and b.get('ack_disconnect') is True:
+            if self.applying.locked():
+                raise web.HTTPConflict(reason='监听正在更新')
+            async with self.applying:
+                await self.apply()
+        elif p=='llm/key' and m in ('PUT','DELETE'):
+            d.change(lambda x:x.update(secret=protect(b['key'].encode()) if m=='PUT' else ''))
+        elif p=='pairings/current' and m=='DELETE':
+            d.change(lambda x:x.update(token=''))
+            self.paircode=''
+            self.clients_ip=''
+        elif p=='keywords' and m=='POST':
+            result['id']=d.terms(m,None,b)
+        elif match:=re.fullmatch(r'keywords/([\w.-]+)(/reset)?',p):
+            if match[2] and m=='POST':
+                d.terms('reset',match[1],{})
+            elif not match[2] and m in ('PATCH','DELETE'):
+                d.terms(m,match[1],b)
+            else:
+                raise web.HTTPNotFound()
+        else:
+            raise web.HTTPNotFound()
+        self.epoch+=1
+        return ok(dict(**result,hot_applied=True,pending=[k for k in NET[1:] if self.live.get(k)!=(d.cfg['bind_ip'],d.cfg[k])]),201 if 'id' in result else 200)
