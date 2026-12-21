@@ -259,7 +259,7 @@ def parse_vote_options(ocr_lines: list[dict[str, Any]] | None, raw_text: str = "
                 options.setdefault(letter, [])
                 if snippet:
                     options[letter].append(snippet)
-                current_letter = letter
+            current_letter = matches[0].group(1).upper() if len(matches) == 1 else None
         elif current_letter is not None:
             # Skip obvious countdown / header noise if it looks purely numeric.
             if re.fullmatch(r"\d+\s*(s|秒)?", line.lower()):

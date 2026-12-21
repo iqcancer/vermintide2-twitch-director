@@ -121,6 +121,26 @@ class PendingTests(unittest.IsolatedAsyncioTestCase):
         await self.frame(text,.5)
         self.assertEqual(len(self.lines),1)
 
+    async def test_four_player_votes_advance_rng(self):
+        # Pick a deterministic seed whose initial 4-choice draw is #D, mirroring the frozen-RNG bug.
+        seed=next(s for s in range(200) if random.Random(s).choice(['#A','#B','#C','#D'])=='#D')
+        self.h.engine.rng=random.Random(seed)
+        self.h.db.config({'personality':'mischievous'})
+        for idx in range(24):
+            t=idx*60.0
+            await self.frame('#A\n#B\n#C\n#D',t)
+            await self.frame('#A\n#B\n#C\n#D',t+2.3)
+        choices=[item['choice'] for item in self.h.history]
+        self.assertEqual(len(choices),24)
+        self.assertEqual(set(choices),{'#A','#B','#C','#D'})
+
+    async def test_four_player_quality_keeps_all_tags_on_flicker(self):
+        await self.frame('#A\n#B',0)
+        await self.frame('#A\n#B\n#C\n#D',.4)
+        await self.frame('#C\n#D',1.2)
+        await self.frame('#C\n#D',2.25)
+        self.assertEqual([o['tag'] for o in self.h.history[0]['options']],['#A','#B','#C','#D'])
+
 class Tests(unittest.TestCase):
     def test_offline_engine(self):
         worker=RapidOcrWorker()
@@ -286,6 +306,8 @@ class Tests(unittest.TestCase):
         en=parse_vote_options(None,'#A A Rat Ogre spawns\n#B Healing draught for all')
         self.assertEqual([o.kind for o in en],['bad','good'])
         self.assertEqual([o.kind for o in parse_vote_options(None,'#A Bardin #B Kerillian #C Saltzpyre')],['neutral']*3)
+        mc=parse_vote_options(None,'#A #B #C #D\n治疗药水')
+        self.assertEqual([(o.tag,o.text,o.kind) for o in mc],[('#A','','neutral'),('#B','','neutral'),('#C','','neutral'),('#D','','neutral')])
 
     def test_horizontal(self):
         result=parse_vote_options([

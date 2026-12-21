@@ -339,7 +339,7 @@ def parse_vote_options(ocr_lines: list[dict[str, Any]] | None, raw_text: str = "
                 options.setdefault(letter, [])
                 if snippet and not _COUNTDOWN.fullmatch(snippet):
                     options[letter].append(snippet)
-                current_letter = letter
+            current_letter = matches[0].group(1).upper() if len(matches) == 1 else None
         elif current_letter is not None:
             # Skip obvious countdown / header noise if it looks purely numeric.
             if re.fullmatch(r"\d+\s*(s|秒)?", line.lower()):
@@ -436,6 +436,18 @@ class DirectorEngine:
         self.bad_streak = 0
         self.good_streak = 0
         self.last_choice: str | None = None
+
+    def fork(self, personality: str | None = None, llm_cfg: dict[str, Any] | None = None) -> DirectorEngine:
+        """Create an isolated snapshot for off-thread decision while advancing the parent RNG."""
+        child = DirectorEngine(
+            personality=self.personality if personality is None else personality,
+            llm_cfg={} if llm_cfg is None else dict(llm_cfg),
+            rng=random.Random(self.rng.getrandbits(256)),
+        )
+        child.bad_streak = self.bad_streak
+        child.good_streak = self.good_streak
+        child.last_choice = self.last_choice
+        return child
 
     def decide(self, options: list[VoteOption], hp_stats: dict[str, Any] | None = None) -> Decision:
         avg_hp, low_count, hp_summary = summarize_hp(hp_stats)

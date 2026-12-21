@@ -6,13 +6,13 @@
 
 ---
 
-## 快速上手（推荐 V2.1 双单文件版）
+## 快速上手（推荐 V2.1.1 双单文件版）
 
-直接前往本仓库右侧 **[Releases (`v2.1.0`)](https://github.com/iqcancer/vermintide2-twitch-director/releases)** 下载成品：
+直接前往本仓库右侧 **[Releases (`v2.1.1`)](https://github.com/iqcancer/vermintide2-twitch-director/releases)** 下载成品：
 
 - **`DirectorServer.exe`**：放导演机（局域网另一台电脑），双击无黑框启动，内置离线 RapidOCR 模型（无需 Windows OCR 语言包），管理台固定 `http://127.0.0.1:8766`，内置 231 条词典、现场 `+有利 / +不利` 一键收编与热更新（不断游戏 IRC 连接）。
 - **`DirectorClient.exe`**：放游戏机（`.NET 10` 自包含单文件，**零 Python / 零 .NET 依赖**），支持证书指纹核对与自动签入（同指纹自动跳过）、`TopMost` 半透明五框拖拽缩放校准、按列抗数字干扰血量检测，以及**关闭即自动还原 `hosts` / 系统代理绕过 / DNS / 新装根证书**（含异常中断残留自检恢复）。
-- **`vermintide2-twitch-director-v2.1.0.rar`**：一键整合包，内含上述两个程序以及双格式人类可读说明。
+- **`vermintide2-twitch-director-v2.1.1.rar`**：一键整合包，内含上述两个程序以及双格式人类可读说明。
 
 ### 文档导航
 - 完整中文上手指南：[docs/使用说明.md](docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) · Word 版：[docs/使用说明.docx](docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.docx)

@@ -1,4 +1,4 @@
-import asyncio, base64, copy, difflib, hashlib, io, json, random, re, secrets, time, unicodedata
+import asyncio, base64, difflib, hashlib, io, json, re, secrets, time, unicodedata
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +23,7 @@ class Candidate:
     @property
     def quality(self):
         lengths = [len(o.text.strip()) for o in self.options]
-        return sum(n > 0 for n in lengths), sum(lengths)
+        return sum(n > 0 for n in lengths), len(self.options), sum(lengths)
 
     @property
     def complete(self):
@@ -325,16 +325,15 @@ class Host:
             return
         opts,hp=item.options,item.hp
         c=self.db.cfg
-        engine=copy.deepcopy(self.engine)
-        engine.personality=c['personality']
         key=self.db.doc['secret']
-        if c['llm_enabled'] and key:
-            engine.llm_cfg=dict(enabled=True,model=c['model'],api_key=reveal(key).decode(),
-                                timeout_sec=c['timeout_sec'],base_url=c['base_url'])
+        llm_cfg=(dict(enabled=True,model=c['model'],api_key=reveal(key).decode(),
+                      timeout_sec=c['timeout_sec'],base_url=c['base_url'])
+                 if c['llm_enabled'] and key else {})
+        engine=self.engine.fork(c['personality'],llm_cfg)
         try:
             d=await asyncio.wait_for(asyncio.to_thread(engine.decide,opts,hp),min(5,c['timeout_sec']))
         except TimeoutError:
-            d=DirectorEngine(c['personality']).decide(opts,hp)
+            d=self.engine.fork(c['personality']).decide(opts,hp)
         if self.allowed(item) and not self.voting.locked():
             await self.vote(d.choice,d.source,d.reason+' '+d.comment,item.sig,opts)
 

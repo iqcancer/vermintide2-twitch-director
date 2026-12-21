@@ -78,6 +78,15 @@ class TestDirectorPrototype(unittest.TestCase):
         self.assertEqual([o.tag for o in neutral], ["#A", "#B", "#C"])
         self.assertTrue(all(o.kind == "neutral" for o in neutral))
 
+        # A multi-tag row followed by shared title text must not dump that text onto #D only
+        mc = parse_vote_options(None, "#A #B #C #D\n治疗药水")
+        self.assertEqual([(o.tag, o.text, o.kind) for o in mc], [
+            ("#A", "", "neutral"),
+            ("#B", "", "neutral"),
+            ("#C", "", "neutral"),
+            ("#D", "", "neutral"),
+        ])
+
     def test_director_personalities(self) -> None:
         opts = parse_vote_options(None, "#A 召唤鼠巨魔\n#B 赐福：治疗药水")
         cruel = DirectorEngine(personality="cruel", rng=random.Random(42))
