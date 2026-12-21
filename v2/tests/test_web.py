@@ -48,9 +48,26 @@ async def main():
                 assert b'PRIVMSG #demo :#D' in await asyncio.wait_for(ir.readline(),2)
                 await expect(page.locator('#log')).to_contain_text('#A 子弹横飞(-3) | #B 治疗(+4)')
                 assert h.best is None
+                await h.decide(None,'#A 月下牧歌\n#B 尖牙小队\n#C',None,h.clock(),h.epoch)
+                await page.get_by_text('#E',exact=True).click()
+                assert b'PRIVMSG #demo :#E' in await asyncio.wait_for(ir.readline(),2)
+                await expect(page.locator('#log .collect')).to_have_count(4)
+                for name,label,weight in [('月下牧歌','+有利',3),('尖牙小队','+不利',-3)]:
+                    opt=page.locator('#log span').filter(has_text=name)
+                    await opt.get_by_role('button',name=label).click()
+                    await expect(opt).to_contain_text('已收录')
+                    await expect(page.locator('#notice')).to_contain_text(name)
+                    assert h.options(None,'#A '+name)[0].score==weight
+                    term=next(t for t in h.db.doc['terms'].values() if t['name']==name)
+                    assert term['enabled'] and term['weight']==3 and term['note']=='现场快速收编'
+                w.write(b'PING :after-collect\r\n')
+                assert await asyncio.wait_for(ir.readline(),2)==b'PONG :after-collect\r\n'
+                await page.click('#words')
+                await page.fill('#filter','现场快速收编')
+                await expect(row).to_have_count(2)
                 assert not errors,errors
                 await browser.close()
-                print('PASS Chrome UI: login, pair, preview, create, toggle, delete, config, same IRC socket, option scores')
+                print('PASS Chrome UI: login, pair, preview, CRUD, config, scores, quick add +3 / -3, same IRC socket')
         finally:
             w.close()
             await h.close()

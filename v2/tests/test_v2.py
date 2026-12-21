@@ -5,13 +5,15 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'server'))
 from checks import smoke
 from host import Host, duplicate, BODY
-from state import identity,Store,BASE,legacy,reveal,save
+from state import identity,Store,BASE,OLD_BASE,legacy,reveal,save,compile_terms
 from cryptography.hazmat.primitives import serialization as ser
-from director import parse_vote_options, DirectorEngine
+from director import parse_vote_options, DirectorEngine, classify_option, EVENTS, EN_EVENTS
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
-from ocr_worker import WindowsOcrWorker
-from checks import sample
+from ocr_worker import RapidOcrWorker, make_lines
+from checks import sample, horizontal_sample
+from types import SimpleNamespace
+from copy import deepcopy
 import base64
 from PIL import Image, ImageDraw, ImageFont
 import io
@@ -120,6 +122,118 @@ class PendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.lines),1)
 
 class Tests(unittest.TestCase):
+    def test_offline_engine(self):
+        worker=RapidOcrWorker()
+        self.addCleanup(worker.close)
+        with patch('socket.socket.connect',side_effect=AssertionError('network')) as connect, \
+             patch('requests.sessions.Session.request',side_effect=AssertionError('HTTP')) as http, \
+             patch('tempfile.NamedTemporaryFile',side_effect=AssertionError('disk crop')):
+            worker.start()
+            e=worker.engine
+            self.assertIsNone(e.text_cls)
+            self.assertFalse(e.use_cls)
+            self.assertEqual(worker.language,'RapidOCR (PP-OCRv6 CPU)')
+            for model in [e.text_det,e.text_rec]:
+                sess=model.session.session
+                self.assertEqual(sess.get_providers(),['CPUExecutionProvider'])
+                self.assertEqual(sess.get_session_options().intra_op_num_threads,4)
+            self.assertGreater(len(e.text_rec.session.get_character_list()),10000)
+            result=worker.recognize_bytes(horizontal_sample())
+            self.assertIn('屏住呼吸',result['text'])
+            self.assertIs(e,worker.engine)
+            connect.assert_not_called()
+            http.assert_not_called()
+
+    def test_missing_model_fails_offline(self):
+        with tempfile.TemporaryDirectory() as d,patch('ocr_worker.assets',return_value=Path(d)), \
+             patch('requests.sessions.Session.request',side_effect=AssertionError('HTTP')) as http:
+            with self.assertRaises(FileNotFoundError):
+                RapidOcrWorker().start()
+            http.assert_not_called()
+
+    def test_memory_rgb_resize(self):
+        worker=RapidOcrWorker()
+        for original,target in [((1280,320),(1280,320)),((2048,512),(1280,320)),((800,216),(800,216))]:
+            def fake(img,use_cls):
+                self.assertFalse(use_cls)
+                self.assertEqual(img.shape,(target[1],target[0],3))
+                self.assertEqual(tuple(img[0,0]),(255,0,0))
+                return SimpleNamespace(txts=None,word_results=())
+            worker.engine=fake
+            buf=io.BytesIO()
+            Image.new('RGBA',original,(255,0,0,255)).save(buf,'PNG')
+            result=worker.recognize_bytes(buf.getvalue())
+            self.assertEqual((result['width'],result['height']),target)
+            self.assertEqual(result['lines'],[])
+
+    def test_fused_rapidocr_box(self):
+        def word(t,x):
+            return (t,.99,[[x+3,32],[x+29,28],[x+30,50],[x,52]])
+        result=SimpleNamespace(txts=['#A 34 #B'],boxes=[[[106,32],[841,29],[849,55],[100,58]]],
+            word_results=[(word('#',100),word('A',130),word('34',460),word('#B',815))])
+        rows=make_lines(result)
+        self.assertEqual((rows[0]['x'],rows[0]['cx'],rows[0]['y']),(100,474.5,29))
+        rows.extend([dict(text='退却',cx=120,y=110),dict(text='反攻',cx=830,y=110)])
+        self.assertEqual([o.text for o in parse_vote_options(rows,img_w=1024,img_h=288)],['退却','反攻'])
+        result.txts=['#A34#B']
+        result.word_results=(('',1.0,None),)
+        opts=parse_vote_options(make_lines(result)+rows[1:],img_w=1024,img_h=288)
+        self.assertEqual([o.text for o in opts],['退却','反攻'])
+
+    def test_event_weights(self):
+        self.assertEqual({k:len(v) for k,v in EN_EVENTS.items()},{-4:5,-3:21,-2:8,4:5,3:6,2:6})
+        index=compile_terms(BASE)
+        for name,weight in EVENTS.items():
+            opt=classify_option('#A',name.upper(),*index)
+            self.assertEqual((opt.score,opt.kind),(weight,'good' if weight>0 else 'bad'),name)
+            self.assertEqual(len(opt.matched),1,name)
+        for name,weight in [("’Eavy Metal",-3),('HEALING DRAUGHT',4),('potion of strength',2),
+                            ('curse of anraheir',-3),('治疗药水',4),('恐怖触手',-4),('失血',-3)]:
+            self.assertEqual(classify_option('#A',name,*index).score,weight)
+
+    def test_merge_v2_without_tombstones(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            s=Store(folder,'127.0.0.1')
+            old=deepcopy(s.doc)
+            old.pop('hidden_builtin_ids')
+            old.update(revision=31,token='test-only',secret='opaque',terms=deepcopy(OLD_BASE))
+            ids={t['name']:k for k,t in BASE.items()}
+            old['terms'].pop(ids['hold your breath'])
+            old['terms'][ids['失血']].update(weight=8,enabled=False,note='手动改过')
+            old['terms'][ids['治疗']].update(name='特殊疗法')
+            old['terms']['custom1']=dict(id='custom1',name='  GUNLINE ',polarity='good',
+                                        weight=7,enabled=True,note='自定义',source='custom')
+            save(s.path,old)
+            new=Store(folder,'127.0.0.1')
+            self.assertEqual(json.loads(s.backup.read_text('utf8')),old)
+            self.assertEqual(new.doc['revision'],32)
+            for k in ('token','secret','config'):
+                self.assertEqual(new.doc[k],old[k])
+            for k,v in old['terms'].items():
+                self.assertEqual(new.doc['terms'][k],v)
+            self.assertNotIn(ids['gunline'],new.doc['terms'])
+            self.assertNotIn(ids['hold your breath'],new.doc['terms'])
+            self.assertEqual(classify_option('#A','gunline',*new.index).score,7)
+            self.assertIn(ids['闪耀长袍'],new.doc['terms'])
+            self.assertEqual(new.doc,Store(folder,'127.0.0.1').doc)
+
+    def test_hidden_reset_reopen(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            s=Store(folder,'127.0.0.1')
+            key=next(k for k,t in BASE.items() if t['name']=='treasure hunt')
+            old=dict(s.doc,terms=deepcopy(OLD_BASE),hidden_builtin_ids=[key])
+            save(s.path,old)
+            s=Store(folder,'127.0.0.1')
+            self.assertNotIn(key,s.doc['terms'])
+            self.assertEqual(classify_option('#A','失血',*s.index).score,-3)
+            s.terms('reset',key,{})
+            s=Store(folder,'127.0.0.1')
+            self.assertEqual(s.doc['terms'][key],BASE[key])
+            s.terms('DELETE',key,{})
+            self.assertNotIn(key,Store(folder,'127.0.0.1').doc['terms'])
+
     def test_merged_tags_and_columns(self):
         def word(text,x,width,y):
             return dict(text=text,x=x,width=width,y=y)
@@ -146,7 +260,7 @@ class Tests(unittest.TestCase):
                          ['横冲直撞','治疗'])
 
     def test_worker_word_boxes(self):
-        worker=WindowsOcrWorker()
+        worker=RapidOcrWorker()
         self.addCleanup(worker.close)
         result=worker.recognize_bytes(base64.b64decode(sample()))
         self.assertEqual((result['width'],result['height']),(840,260))
@@ -158,17 +272,9 @@ class Tests(unittest.TestCase):
                 self.assertAlmostEqual(w['x']+w['width']/2,w['cx'],delta=.15)
 
     def test_real_ocr_horizontal_1440p_crop(self):
-        im=Image.new('RGB',(1024,288),(26,28,38))
-        draw=ImageDraw.Draw(im)
-        font=ImageFont.truetype('msyh.ttc',44)
-        for x,y,text in [(180,25,'#A'),(490,25,'34'),(760,25,'#B'),
-                         (130,120,'子弹横飞'),(710,120,'屏住呼吸')]:
-            draw.text((x,y),text,font=font,fill='white')
-        buf=io.BytesIO()
-        im.save(buf,'PNG')
-        worker=WindowsOcrWorker()
+        worker=RapidOcrWorker()
         self.addCleanup(worker.close)
-        r=worker.recognize_bytes(buf.getvalue())
+        r=worker.recognize_bytes(horizontal_sample())
         opts=parse_vote_options(r['lines'],r['text'],r['width'],r['height'])
         self.assertEqual([(o.tag,o.text) for o in opts],[('#A','子弹横飞'),('#B','屏住呼吸')])
 
@@ -300,8 +406,16 @@ class Packages(unittest.TestCase):
             print(name,len(raw),hashlib.sha256(raw).hexdigest(),text)
             self.assertEqual(p.returncode,0,text)
             self.assertTrue(text.startswith('PASS'))
-    def test_gui_exes(self):
+    def test_server_exe(self):
+        from PyInstaller.archive.readers import CArchiveReader
+        archive=CArchiveReader(str(ROOT/'dist'/'DirectorServer.exe'))
+        names={s.replace('\\','/') for s in archive.toc}
+        self.assertEqual({n for n in names if n.endswith('.onnx')},
+                         {'rapidocr/models/PP-OCRv6_det_small.onnx','rapidocr/models/PP-OCRv6_rec_small.onnx'})
+        self.assertTrue({'rapidocr/config.yaml','rapidocr/default_models.yaml'}<=names)
+        self.assertFalse(any('opencv_videoio_ffmpeg' in n for n in names))
         self.tool('DirectorServer')
+    def test_client_exe(self):
         self.tool('DirectorClient')
 
     def test_interop(self):

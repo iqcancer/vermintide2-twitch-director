@@ -69,17 +69,30 @@ def main():
     loop.call_soon_threadsafe(loop.stop)
 
 if __name__=='__main__':
-    if len(sys.argv)==3 and sys.argv[1]=='--self-test':
+    if len(sys.argv) in (2,3) and sys.argv[1]=='--self-test':
+        blocked=[]
+        def isolated_network(event,args):
+            if event in ('socket.connect','socket.getaddrinfo','socket.gethostbyname'):
+                host=args[1][0] if event=='socket.connect' else args[0]
+                if host not in ('127.0.0.1','::1',None):
+                    blocked.append(str(host))
+                    raise PermissionError('self-test allows only loopback')
+        sys.addaudithook(isolated_network)
         from checks import smoke
+        report=Path(sys.argv[2]) if len(sys.argv)==3 else None
         try:
             w=tk.Tk()
             w.withdraw()
             w.update_idletasks()
             w.destroy()
             result=asyncio.run(asyncio.wait_for(smoke(),40))
-            Path(sys.argv[2]).write_text(result,'utf8')
+            if blocked:
+                raise RuntimeError('unexpected outbound connection')
+            if report:
+                report.write_text(result+' loopback-only','utf8')
         except Exception:
-            Path(sys.argv[2]).write_text(traceback.format_exc(),'utf8')
+            if report:
+                report.write_text(traceback.format_exc(),'utf8')
             sys.exit(1)
     elif len(sys.argv)==1:
         try:

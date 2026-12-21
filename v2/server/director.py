@@ -160,6 +160,41 @@ _GOOD_KEYWORDS: list[tuple[str, int]] = [
     ("coin", 2),
 ]
 
+# Previous versions represented a deleted built-in only by its absence.
+PREVIOUS_SEED = dict(_GOOD_KEYWORDS + _BAD_KEYWORDS)
+
+# 50 event names plus the spelling without the initial apostrophe in 'Eavy Metal.
+EN_EVENTS = {
+    -4: ("all the rage", "bad indigestion", "the bloodkine wakes", "fire and fury", "writhing horror"),
+    -3: ("all aboard the wild ride", "blackfurs on parade", "cruel hooks", "'eavy metal",
+         "eavy metal", "gunline", "hold your breath", "kill it with fire", "sneaking, stabbing",
+         "soul drinkers", "unstable breed", "berserker band", "pestilens hymn",
+         "blood loss", "curse of anraheir", "curse of the rat", "curse of tainted blood",
+         "darkness of heresy", "massed tangling thorns", "tzeentchian twins", "lightning strike"),
+    -2: ("release the slaves", "act on instinct", "curse of comradeship", "mark of khorne",
+         "tangling thorn", "ranald's sparking gift", "weapons ablaze", "chasing spirit"),
+    4: ("blessing of regeneration", "earth blood", "glittering robe", "healing draught", "medical supplies"),
+    3: ("fozzrik's fantastic fulminate", "guns blazing", "savage beast of horrors",
+        "boon of concentration", "boon of speed", "boon of strength"),
+    2: ("potion of concentration", "potion of speed", "potion of strength", "bomb",
+        "incendiary bomb", "treasure hunt"),
+}
+ZH_EVENTS = {
+    -4: ("恐怖触手", "横冲直撞", "消化不良", "怒火", "狂怒"),
+    -3: ("子弹横飞", "屏住呼吸", "燃烧殆尽", "全员上车", "重金属", "黑毛", "残酷之钩", "潜行", "背刺", "噬魂",
+         "瘟疫赞歌", "圣歌", "不稳定", "狂战士", "失血", "安拉赫尔", "异端黑暗", "黑暗降临", "暗无天日",
+         "荆棘", "缠绕", "雷击", "闪电"),
+    -2: ("释放奴隶", "凭直觉", "本能", "袍泽", "同袍", "恐虐", "拉纳德", "追魂", "幽灵"),
+    4: ("再生祝福", "大地之血", "闪耀长袍", "医疗用品", "治疗药水"),
+    3: ("全火力", "火力全开", "神圣"),
+    2: ("寻宝", "宝藏", "速度药水", "力量药水", "专注药水", "碎片手雷", "破片手雷"),
+}
+EVENTS = {name: val for group in (EN_EVENTS, ZH_EVENTS)
+          for val, names in group.items() for name in names}
+_SEED = PREVIOUS_SEED | EVENTS
+_GOOD_KEYWORDS = [(k, v) for k, v in _SEED.items() if v > 0]
+_BAD_KEYWORDS = [(k, v) for k, v in _SEED.items() if v < 0]
+
 _TAG_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])[#＃]\s*([A-Ea-e])(?![A-Za-z0-9])")
 
 
@@ -184,7 +219,7 @@ class Decision:
 
 def _normalize_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
-    # Windows.Media.Ocr (zh-Hans-CN) inserts spaces between CJK glyphs; collapse them cleanly.
+    # Grouped character boxes may introduce whitespace between Chinese glyphs.
     cjk = r"[\u4e00-\u9fff：，。！？；、（）【】《》“”‘’]"
     prev = None
     while prev != cleaned:
@@ -216,7 +251,11 @@ def _pieces(line):
 
     for text, left, right, y in words:
         # Usually each tag occupies one word. A fused word only has one bounding box.
-        matches = list(_TAG_INLINE_RE.finditer(text))
+        # RapidOCR sometimes emits a single compact countdown like "#A34#B".
+        if re.fullmatch(r"(?:[#＃][A-Ea-e]\s*\d*\s*){2,5}", text):
+            matches = list(re.finditer(r"[#＃]([A-Ea-e])", text))
+        else:
+            matches = list(_TAG_INLINE_RE.finditer(text))
         pos = 0
         for match in matches:
             if text[pos:match.start()].strip():
@@ -252,7 +291,10 @@ def _horizontal(items, img_w, img_h):
             nearest = min(anchors, key=lambda a: abs(cx-a[1]))[0]
             groups.setdefault(nearest, []).append((cx, text))
         for tag, words in groups.items():
-            columns[tag].append((line["y"], min(words)[0], " ".join(t for _, t in sorted(words))))
+            # Preserve punctuation and English spacing when this is a single
+            # description box. Split fused rows only where the columns demand it.
+            text = line["text"] if len(groups)==1 and len(words)==len(row) else " ".join(t for _,t in sorted(words))
+            columns[tag].append((line["y"], min(words)[0], text))
     return [classify_option("#"+tag, _normalize_text(" ".join(t for _, _, t in sorted(parts))))
             for tag, parts in sorted(columns.items())]
 
@@ -314,16 +356,18 @@ def parse_vote_options(ocr_lines: list[dict[str, Any]] | None, raw_text: str = "
 
 
 def classify_option(tag: str, text: str, good=_GOOD_KEYWORDS, bad=_BAD_KEYWORDS) -> VoteOption:
-    lower = text.lower()
+    lower = " ".join(text.lower().replace("’", "'").split())
     compact = re.sub(r"\s+", "", lower)
     score = 0
     matched: list[str] = []
-    for kw, weight in good:
-        hay = compact if any("\u4e00" <= ch <= "\u9fff" for ch in kw) else lower
-        if kw in hay:
-            score += weight
-            matched.append(f"{kw}({weight:+d})")
-    for kw, weight in bad:
+    # An exact title takes its live dictionary weight once. Otherwise preserve
+    # additive substring scoring for descriptions and legacy generic keywords.
+    exact = compact if compact in EVENTS else lower
+    for kw, weight in (*good, *bad):
+        if exact in EVENTS and kw == exact:
+            score = weight
+            matched = [f"{kw}({weight:+d})"]
+            break
         hay = compact if any("\u4e00" <= ch <= "\u9fff" for ch in kw) else lower
         if kw in hay:
             score += weight

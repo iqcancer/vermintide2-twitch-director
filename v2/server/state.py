@@ -5,7 +5,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization as ser
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from director import _GOOD_KEYWORDS, _BAD_KEYWORDS, classify_option
+from director import _GOOD_KEYWORDS, _BAD_KEYWORDS, PREVIOUS_SEED, classify_option
 
 def protect(b):
     return win32crypt.CryptProtectData(b, None, None, None, None, 1).hex()
@@ -91,15 +91,41 @@ def clean(name):
     name = ' '.join(name.lower().split())
     return re.sub(r'\s+', '', name) if re.search('[一-鿿]',name) else name
 
-def seed():
+def seed(entries=None):
     table = {}
-    for name, val in _GOOD_KEYWORDS+_BAD_KEYWORDS:
+    for name, val in (entries if entries is not None else _GOOD_KEYWORDS+_BAD_KEYWORDS):
         key = 'builtin.'+hashlib.sha256(name.encode()).hexdigest()[:16]
         table[key] = dict(id=key, name=name, weight=abs(val), enabled=True,
                           polarity='good' if val>0 else 'bad',note='',source='builtin')
     return table
 
 BASE = seed()
+OLD_BASE = seed(PREVIOUS_SEED.items())
+
+def merge_builtins(doc):
+    table = doc['terms']
+    # Old V2 did not record tombstones. Missing entries from its known factory
+    # inventory were user deletions, not candidates for automatic reinstatement.
+    hidden = set(doc.get('hidden_builtin_ids', []))
+    if 'hidden_builtin_ids' not in doc:
+        hidden.update(OLD_BASE.keys() - table.keys())
+    for key in hidden:
+        if key in BASE and table.get(key, {}).get('source') == 'builtin':
+            table.pop(key)
+    doc['hidden_builtin_ids'] = sorted(hidden)
+    names = {clean(row['name']) for row in table.values()}
+    for key, default in BASE.items():
+        if key in hidden:
+            continue
+        if key in table:
+            if key in OLD_BASE and table[key] == OLD_BASE[key] and default != OLD_BASE[key]:
+                table[key] = default.copy()
+            continue
+        name = clean(default['name'])
+        if name not in names:
+            table[key] = default.copy()
+            names.add(name)
+
 def compile_terms(table):
     seen = set()
     good, bad = [], []
@@ -159,8 +185,16 @@ class Store:
             config = dict(bind_ip=ip,api_port=443,irc_port=6667,ingest_port=8765,vote_repeat=1,
                           enabled=True,personality='mischievous',min_options=2,vote_cooldown_sec=12,
                           llm_enabled=False,base_url='',model='',timeout_sec=5)
-            doc = dict(schema=2,revision=1,config=config,terms=copy.deepcopy(BASE),secret='',token='')
+            doc = dict(schema=2,revision=1,config=config,terms=copy.deepcopy(BASE),hidden_builtin_ids=[],secret='',token='')
             save(self.path,doc)
+        merged = copy.deepcopy(doc)
+        merge_builtins(merged)
+        if merged != doc:
+            compile_terms(merged['terms'])
+            merged['revision'] += 1
+            save(self.backup,doc)
+            save(self.path,merged)
+            doc = merged
         self.doc = doc
         self.index = compile_terms(doc['terms'])
 
@@ -193,8 +227,12 @@ class Store:
             table=d['terms']
             if action=='reset':
                 table[key]=copy.deepcopy(BASE[key])
+                if key in d['hidden_builtin_ids']:
+                    d['hidden_builtin_ids'].remove(key)
             elif action=='DELETE':
                 del table[key]
+                if key in BASE and key not in d['hidden_builtin_ids']:
+                    d['hidden_builtin_ids'].append(key)
             else:
                 if not patch.keys()<={'name','weight','enabled','polarity','note'}:
                     raise ValueError('字段错误')

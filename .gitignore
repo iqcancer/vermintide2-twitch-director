@@ -15,6 +15,7 @@ v2/.venv-server/
 __pycache__/
 *.py[cod]
 *.spec
+!v2/DirectorServer.spec
 v2/build/
 v2/dist/
 v2/release_bundle/

@@ -5,7 +5,7 @@ from pathlib import Path
 from aiohttp import web
 from PIL import Image
 from director import DirectorEngine, parse_vote_options, classify_option, summarize_hp
-from ocr_worker import WindowsOcrWorker
+from ocr_worker import RapidOcrWorker
 from state import Store, identity, BASE, protect, reveal
 
 BODY=b'{"data":[{"id":"420","login":"rat","user_login":"rat"}]}'
@@ -92,7 +92,7 @@ class Host:
         self.history=deque(maxlen=30)
         self.commands=deque(maxlen=64)
         self.engine=DirectorEngine()
-        self.ocr=WindowsOcrWorker()
+        self.ocr=RapidOcrWorker()
         self.ready=False
         self.jobs=asyncio.Queue(1)
         self.listeners={}
@@ -363,11 +363,8 @@ class Host:
                 result=await asyncio.to_thread(self.ocr.recognize_bytes,png)
                 if not result.get('ok'):
                     raise ValueError('识别失败')
-                if self.ocr.language.lower().startswith('zh'):
-                    await self.decide(result['lines'],result['text'],hp,start,epoch,
-                                      result.get('width',0),result.get('height',0))
-                else:
-                    self.ocr_error='请安装中文 OCR 语言包，自动投票已暂停'
+                await self.decide(result['lines'],result['text'],hp,start,epoch,
+                                  result.get('width',0),result.get('height',0))
             except Exception as e:
                 self.clear_pending()
                 self.ready=False
@@ -473,7 +470,7 @@ class Host:
                 terms=[t for t in d.doc['terms'].values() if r.query.get('q','').lower() in t['name'].lower()
                        and r.query.get('source',t['source'])==t['source']
                        and r.query.get('enabled',str(t['enabled']).lower())==str(t['enabled']).lower()]
-                return ok(dict(items=terms,hidden=[v for k,v in BASE.items() if k not in d.doc['terms']]))
+                return ok(dict(items=terms,hidden=[BASE[k] for k in d.doc['hidden_builtin_ids'] if k in BASE]))
             if p.startswith('keywords/'):
                 return ok(dict(item=d.doc['terms'][p.split('/')[1]]))
             raise web.HTTPNotFound()

@@ -3,8 +3,8 @@ let rev=0, terms=[], edit='', conf={}, expires=0
 const node=(tag,text)=>{let n=document.createElement(tag);n.textContent=text;return n}
 function action(el,fn){el.onclick=async()=>{say('');try{await fn()}catch(e){say(e.message)}}}
 function button(text,fn){let b=node('button',text);action(b,fn);return b}
-async function call(path,method='GET',body){
- const r=await fetch(path=='login'?'/login':'/api/v2/'+path,{method,headers:{'Content-Type':'application/json','X-Director':'1','If-Match':'"'+rev+'"','Idempotency-Key':crypto.randomUUID()},body:JSON.stringify(body)})
+async function call(path,method='GET',body,expected=rev){
+ const r=await fetch(path=='login'?'/login':'/api/v2/'+path,{method,headers:{'Content-Type':'application/json','X-Director':'1','If-Match':'"'+expected+'"','Idempotency-Key':crypto.randomUUID()},body:JSON.stringify(body)})
  const data=await r.json()
  if(!r.ok)throw Error(r.status==401?'请从服务端窗口重新打开管理页':data.message)
  return data
@@ -22,6 +22,50 @@ $('dash').click()
 for(let tag of ['#A','#B','#C','#D','#E'])$('votes').append(button(tag,async()=>{await call('vote','POST',{vote:tag});await statusNow()}))
 action($('pair'),async()=>{let data=await call('pairings','POST',{});expires=Date.now()+120000;$('code').textContent=data.code})
 action($('revoke'),async()=>{if(confirm('撤销此设备的上报权限？')){await write('pairings/current','DELETE');expires=0}})
+let adding=false, lastHistory=''
+async function collect(name,polarity,expected){
+ if(adding)return
+ adding=true
+ try{
+   const data=await call('keywords','POST',{name,polarity,weight:3,enabled:true,note:'现场快速收编'},expected)
+   if(rev===expected)rev=data.revision
+   await list()
+   say('已收编「'+name+'」 · '+(polarity==='good'?'有利 +3':'不利 −3')+'，下轮生效')
+ }finally{
+   adding=false
+   lastHistory=''
+   await statusNow()
+ }
+}
+function renderHistory(s){
+ const key=JSON.stringify([s.revision,s.history])
+ if(adding||key===lastHistory)return
+ const known=new Set(terms.filter(t=>!t.hidden).map(t=>t.name.trim().toLowerCase()))
+ $('log').replaceChildren(...s.history.map(i=>{
+   const row=node('div',''),details=node('div','')
+   row.className='decision'
+   row.append(node('p',i.time+'　'+i.choice+' · '+i.source+' · 写出 '+i.delivered+'　'+i.reason))
+   for(const [index,o] of (i.options||[]).entries()){
+     if(index)details.append(' | ')
+     const name=(o.text||'').trim()
+     const part=node('span',o.tag+' '+(name||'〔无文字〕')+'('+(o.score>0?'+':'')+o.score+')')
+     if(name&&o.score===0){
+       if(known.has(name.toLowerCase()))part.append(node('small',' 已收录'))
+       else for(const [polarity,label] of [['good','+有利'],['bad','+不利']]){
+         const b=button(label,()=>collect(name,polarity,s.revision))
+         b.className='collect '+polarity
+         b.title='将「'+name+'」加入词典，权重 3'
+         part.append(b)
+       }
+     }
+     details.append(part)
+   }
+   if(!details.childNodes.length)details.textContent='本轮无可用解析'
+   row.append(details)
+   return row
+ }))
+ lastHistory=key
+}
 async function statusNow(){
  try{
  let s=await call('status')
@@ -31,13 +75,7 @@ async function statusNow(){
  $('hp').textContent=s.hp;$('ocr').textContent=s.text
  $('pin').textContent=s.pin
  $('address').textContent=Object.entries(s.live).map(([key,v])=>key+' '+v.join(':')).join('　')+(s.paired?'　已配对':'　未配对')+'　SHA-256 ↓'
- $('log').replaceChildren(...s.history.map(i=>{
-   const row=node('div','')
-   row.append(node('p',i.time+'　'+i.choice+' · '+i.source+' · 写出 '+i.delivered+'　'+i.reason))
-   const details=(i.options||[]).map(o=>o.tag+' '+(o.text||'〔无文字〕')+'('+(o.score>0?'+':'')+o.score+')')
-   row.append(node('pre',details.join(' | ')||'本轮无可用解析'))
-   return row
- }))
+ renderHistory(s)
  if(Date.now()>expires)$('code').textContent=''
  }catch(e){$('signal').textContent='管理连接已断开 · '+e.message}
 }
@@ -70,7 +108,7 @@ function draft(){return {name:$('name').value.trim(),weight:Number($('weight').v
 action($('clear'),()=>form())
 action($('save'),async()=>{await write('keywords'+(edit?'/'+edit:''),edit?'PATCH':'POST',draft());form();await list()})
 action($('preview'),async()=>{let r=(await call('keywords/preview','POST',{id:edit,draft:$('name').value?draft():{},text:$('test').value})).result;$('result').textContent='分值 '+r.score+' · '+r.kind+'　'+r.matched.join(' / ')})
-async function list(){let d=await call('keywords');terms=d.items.concat(d.hidden.map(x=>({...x,hidden:true})));render()}
+async function list(){let d=await call('keywords');terms=d.items.concat(d.hidden.map(x=>({...x,hidden:true})));lastHistory='';render()}
 function render(){
  let rows=[]
  for(let t of terms){

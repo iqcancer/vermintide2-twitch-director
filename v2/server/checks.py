@@ -1,4 +1,4 @@
-import asyncio, base64, io, ssl, tempfile
+import asyncio, base64, io, ssl, tempfile, time, statistics
 from pathlib import Path
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
@@ -17,6 +17,28 @@ def sample():
     buf=io.BytesIO()
     im.save(buf,'PNG')
     return base64.b64encode(buf.getvalue()).decode()
+
+def horizontal_sample():
+    im=Image.new('RGB',(1024,288),(26,28,38))
+    draw=ImageDraw.Draw(im)
+    font=ImageFont.truetype('msyh.ttc',44)
+    for x,y,text in [(180,25,'#A'),(490,25,'34'),(760,25,'#B'),
+                     (130,120,'子弹横飞'),(710,120,'屏住呼吸')]:
+        draw.text((x,y),text,font=font,fill='white')
+    buf=io.BytesIO()
+    im.save(buf,'PNG')
+    return buf.getvalue()
+
+def benchmark(h):
+    data=horizontal_sample()
+    durations=[]
+    for _ in range(5):
+        start=time.perf_counter()
+        r=h.ocr.recognize_bytes(data)
+        durations.append((time.perf_counter()-start)*1000)
+        opts=h.options(r['lines'],r['text'],r['width'],r['height'])
+        require([(o.tag,o.text) for o in opts]==[('#A','子弹横飞'),('#B','屏住呼吸')],r['text'])
+    return f'1024x288 CPU n=5 median={statistics.median(durations):.1f}ms mean={statistics.mean(durations):.1f}ms'
 
 async def smoke():
     with tempfile.TemporaryDirectory() as folder:
@@ -98,6 +120,7 @@ async def smoke():
                 await request('POST',admin+'vote',b=dict(vote='#E'))
                 require((await ir.readline()).endswith(b'PRIVMSG #other :#E\r\n'),'manual')
                 iw.close()
-                return 'PASS TLS/IRC/HTTPS/OCR '+h.ocr.language+' CRUD hot manual'
+                timing=await asyncio.to_thread(benchmark,h)
+                return 'PASS TLS/IRC/HTTPS/OCR '+h.ocr.language+' CRUD hot manual '+timing
         finally:
             await h.close()

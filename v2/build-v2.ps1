@@ -1,3 +1,4 @@
+param([switch]$ServerOnly)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
@@ -12,9 +13,13 @@ $restore=@('restore','client','--packages','.\build\cache')
 if(Test-Path -LiteralPath '.\build\packages\microsoft.windowsdesktop.app.runtime.win-x64.10.0.16.nupkg'){
     $restore+=@('--source','build\packages','-p:NuGetAudit=false')
 }
-Invoke-CheckedBuild dotnet $restore
-Invoke-CheckedBuild dotnet @('publish','client','-c','Release','--no-restore','-o','dist')
-Invoke-CheckedBuild $python @('-m','PyInstaller','--clean','--noconfirm','--windowed','--onefile','--name','DirectorServer','--specpath','build','--workpath','build\py','--distpath','dist','--add-data',"$PWD\server\index.html:.",'--add-data',"$PWD\server\app.css:.",'--add-data',"$PWD\server\app.js:.",'--paths',"$PWD\server",'server\main.pyw')
-Invoke-CheckedBuild $python @('-X','utf8','-B','tests\test_v2.py')
+if(-not $ServerOnly){
+    Invoke-CheckedBuild dotnet $restore
+    Invoke-CheckedBuild dotnet @('publish','client','-c','Release','--no-restore','-o','dist')
+}
+Invoke-CheckedBuild $python @('-m','PyInstaller','--clean','--noconfirm','--workpath','build\py','--distpath','dist','DirectorServer.spec')
+$tests=@('-X','utf8','-B','tests\test_v2.py')
+if($ServerOnly){$tests+=@('Tests','PendingTests','Packages.test_server_exe')}
+Invoke-CheckedBuild $python $tests
 Invoke-CheckedBuild $python @('-X','utf8','-B','tests\test_web.py')
 Get-FileHash -Algorithm SHA256 -Path .\dist\*.exe
