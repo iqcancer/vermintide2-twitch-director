@@ -1,16 +1,19 @@
+import battle
+from templates import TEMPLATES
 import asyncio, base64, difflib, hashlib, io, json, re, secrets, time, unicodedata
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from aiohttp import web
 from PIL import Image
-from director import DirectorEngine, parse_vote_options, classify_option, summarize_hp
+from director import (DirectorEngine, VoteOption, mod_option, parse_vote_frame, match_key, classify_option,
+                      summarize_hp, DEFAULT_SPEECH_TEMPLATES, render_speech)
 from ocr_worker import RapidOcrWorker
-from state import Store, identity, BASE, protect, reveal
+from state import Store, private, identity, BASE, protect, reveal, normalize_speech
 
 BODY=b'{"data":[{"id":"420","login":"rat","user_login":"rat"}]}'
-TAGS = ['#A','#B','#C','#D','#E']
-NET = ('bind_ip','api_port','irc_port','ingest_port')
+TAGS = ['#'+letter for letter in 'ABCDEFGH']
+NET = ('bind_ip','api_port','irc_port','ingest_port','mod_port')
 
 @dataclass
 class Candidate:
@@ -19,22 +22,33 @@ class Candidate:
     hp: dict | None
     start: float
     epoch: int
+    event_title: str = ""
+    event_score: int = 0
+    event_kind: str = "neutral"
 
     @property
     def quality(self):
         lengths = [len(o.text.strip()) for o in self.options]
-        return sum(n > 0 for n in lengths), len(self.options), sum(lengths)
+        described = len(lengths) if self.event_title else sum(n > 0 for n in lengths)
+        return described, len(lengths), bool(self.event_title), sum(lengths)+len(self.event_title)
 
     @property
     def complete(self):
-        return all(o.text.strip() for o in self.options)
+        return bool(self.event_title) or all(o.text.strip() for o in self.options)
 
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 def duplicate(a,b):
+    # The repeated player labels swamp fuzzy similarity, even for opposite
+    # events. A missing title with identical empty slots can be an OCR dropout.
+    if a.startswith('EVENT:') or b.startswith('EVENT:'):
+        if a.startswith('EVENT:') and b.startswith('EVENT:'):
+            return match_key(a[6:].partition('|#')[0]) == match_key(b[6:].partition('|#')[0])
+        titled,plain = (a,b) if a.startswith('EVENT:') else (b,a)
+        return titled.partition('|#')[2] == plain.removeprefix('#')
     def chars(s):
-        return {c for c in re.sub(r'#[A-E]:?|\|','',s) if not c.isspace() and not unicodedata.category(c).startswith('P')}
+        return {c for c in re.sub(r'#[A-H]:?|\|','',s) if not c.isspace() and not unicodedata.category(c).startswith('P')}
     x,y = chars(a),chars(b)
     return a==b or difflib.SequenceMatcher(None,a,b).ratio()>=.72 or len(x&y)/max(1,len(x|y))>=.70
 
@@ -102,7 +116,16 @@ class Host:
         self.paircode=''
         self.expire=self.tries=self.beat=0
         self.received=deque()
-        self.clients_ip=''
+        self.clients_ip=self.mod_ip=''
+        self.mod_seen=0
+        self.mod_state={}
+        self.mod_key=None
+        self.mod_level=None
+        self.mod_generation=0
+        self.ocr_hp='尚未收到血条'
+        self.mod_decisions={}
+        self.mod_lock=asyncio.Lock()
+        self.requested={}
         self.applying=asyncio.Lock()
         self.voting=asyncio.Lock()
         self.admin_port=0 if isolated else 8766
@@ -122,6 +145,7 @@ class Host:
         self.clear_pending()
         self.current=''
         self.current_options=[]
+        self.current_candidate=None
 
     def make_ticket(self):
         k=secrets.token_urlsafe(32)
@@ -136,7 +160,7 @@ class Host:
         await self.apply()
 
     async def site(self,handler,ip,port,ctx):
-        app=web.Application(middlewares=[errors],client_max_size=4*1024**2 if ctx else 65536)
+        app=web.Application(middlewares=[errors],client_max_size=4*1024**2 if handler==self.ingest else 65536)
         app.router.add_route('*','/{rest:.*}',handler)
         runner=web.AppRunner(app,access_log=None,shutdown_timeout=1,keepalive_timeout=8,auto_decompress=False)
         await runner.setup()
@@ -148,23 +172,26 @@ class Host:
         return runner,runner.addresses[0][1]
 
     async def bind(self,key,ip,port):
+        requested=(ip,port)
         if self.isolated:
             ip,port='127.0.0.1',0
-        if key=='ingest_port':
-            listener,port=await self.site(self.ingest,ip,port,self.tls)
-        else:
-            opts=dict(ssl=self.tls,ssl_handshake_timeout=4) if key=='api_port' else {}
-            listener=await asyncio.start_server(self.helix if opts else self.irc,ip,port,limit=16384,**opts)
+        if key=='irc_port':
+            listener=await asyncio.start_server(self.irc,ip,port,limit=16384)
             port=listener.sockets[0].getsockname()[1]
+        else:
+            handler=self.ingest if key=='ingest_port' else self.game_api
+            listener,port=await self.site(handler,ip,port,None if key=='mod_port' else self.tls)
         self.listeners[key]=listener
         self.live[key]=(ip,port)
+        self.requested[key]=requested
 
     async def unbind(self,key):
         item=self.listeners.pop(key,None)
         self.live.pop(key,None)
+        self.requested.pop(key,None)
         if not item:
             return
-        if key=='ingest_port':
+        if key!='irc_port':
             await item.cleanup()
         else:
             item.close()
@@ -177,7 +204,7 @@ class Host:
         cfg=self.db.cfg
         self.error=''
         for k in NET[1:]:
-            old=self.live.get(k)
+            old=self.requested.get(k)
             if old==(cfg['bind_ip'],cfg[k]):
                 continue
             await self.unbind(k)
@@ -200,20 +227,149 @@ class Host:
             await self.unbind(k)
         await asyncio.to_thread(self.ocr.close)
 
-    async def helix(self,r,w):
-        try:
-            header=await asyncio.wait_for(r.readuntil(b'\r\n\r\n'),3)
-            if re.match(rb'GET /helix/(users|streams)(\?[^ \r\n]*)? HTTP/1\.[01]\r\n',header):
-                w.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: '+str(len(BODY)).encode()+b'\r\n\r\n'+BODY)
-                await w.drain()
-                self.http_ok+=1
-            else:
-                w.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-                await w.drain()
-        except (OSError,TimeoutError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
-            pass
-        finally:
-            w.close()
+    @property
+    def mod_active(self):
+        return self.mod_seen>0 and self.clock()-self.mod_seen<15
+
+    def telemetry(self):
+        state=self.mod_state if self.mod_active else {}
+        age=self.clock()-self.beat if self.beat else None
+        return dict(data_source='mod' if self.mod_active else 'ocr' if age is not None and age<15 else 'idle',
+                    mod_age=round(self.clock()-self.mod_seen,2) if self.mod_seen else None,
+                    map_info=state.get('map',{}),combat_info=state.get('combat',{}),
+                    players=state.get('players',[]),templates_count=len(TEMPLATES))
+
+    async def game_api(self,r):
+        if r.method=='GET' and r.path in ('/helix/users','/helix/streams'):
+            if not r.secure and not private(r.remote):
+                raise web.HTTPForbidden()
+            self.http_ok+=1
+            response=web.Response(body=BODY,content_type='application/json')
+            response.force_close()  # legacy raw TLS clients read until EOF
+            return response
+        if not private(r.remote) or r.headers.get('Origin'):
+            raise web.HTTPForbidden()
+        settings={k:self.db.cfg[k] for k in ('multi_target_threshold','mod_broadcast')}
+        if r.method=='GET' and r.path=='/api/v2/mod/ping':
+            port=self.live.get('irc_port',(None,self.db.cfg['irc_port']))[1]
+            return web.json_response(dict(ok=True,boot_id=self.boot,irc_port=port,**settings))
+        if r.method!='POST' or r.path!='/api/v2/mod/state':
+            raise web.HTTPNotFound()
+        data=await asyncio.wait_for(body(r),4)
+        result=await self.mod_report(data,r.remote)
+        return web.json_response(dict(ok=True,config=settings,**result))
+
+    def mod_options(self,vote):
+        raw=vote.get('options') or vote.get('tags') or []
+        if not isinstance(raw,list) or not 1<=len(raw)<=len(TAGS):
+            raise ValueError('options')
+        opts=[]
+        for i,value in enumerate(raw):
+            if isinstance(value,str):
+                value={'tag':value} if value.upper().lstrip('#') in 'ABCDEFGH' and len(value.lstrip('#'))==1 else {'template_id':value}
+            tag=str(value.get('tag',TAGS[i])).upper()
+            if not tag.startswith('#'):
+                tag='#'+tag
+            if tag not in TAGS or any(o.tag==tag for o in opts):
+                raise ValueError('tag')
+            opts.append(mod_option(value,tag,self.db.index))
+        event=vote.get('shared_event') or vote.get('shared_template_id') or vote.get('event_template_id')
+        if not event and vote.get('template_id'):
+            event=vote
+        if not event and opts[0].multiple_choice and all(o.template_id==opts[0].template_id for o in opts):
+            event=vars(opts[0])
+        shared=mod_option(event,'EVENT',self.db.index) if event else None
+        if shared and (shared.multiple_choice or vote.get('multiple_choice') is True):
+            shared.multiple_choice=True
+            opts=[VoteOption(o.tag,'') for o in opts]
+        return opts,shared
+
+    def reset_mod_votes(self):
+        self.mod_generation+=1
+        self.mod_decisions.clear()
+        self.mod_key=None
+        self.epoch+=1
+
+    async def mod_report(self,data,remote):
+        """mutitwitch sends {map,combat,players,vote:{activated,vote_key,options,shared_event?}}.
+
+        Use one stable player_id per player. A shared event has hero tags as
+        options; otherwise each option carries its own template_id and metadata.
+        Repost the same key for retries. The key is scoped to a map / IRC join.
+        """
+        state=battle.snapshot(data)
+        vote=data.get('vote') or {}
+        key=vote.get('vote_key',data.get('vote_key'))
+        keep=state['map']['in_keep']
+        active=not keep and vote.get('activated') is True and bool(vote.get('options') or vote.get('tags'))
+        if not keep and not state['players'] and not active and not (data.get('map') or data.get('combat') or 'vote' in data):
+            raise ValueError('empty snapshot')
+        if active:
+            if type(key) not in (int,str) or not 1<=len(str(key).strip())<=128:
+                raise ValueError('vote_key')
+            opts,shared=self.mod_options(vote)
+        level=state['map'].get('level_key')
+        if keep or (level and self.mod_level and level!=self.mod_level) or (self.mod_ip and self.mod_ip!=remote):
+            self.reset_mod_votes()
+        if level:
+            self.mod_level=level
+        if not self.mod_active:
+            self.epoch+=1
+            while not self.jobs.empty():
+                self.jobs.get_nowait()
+        self.mod_seen=self.clock()
+        self.mod_ip=remote
+        self.mod_state=dict(state,vote=vote)
+        self.mod_key=key if active else None
+        self.hp=battle.hp_summary(state['players']) or '等待玩家数据'
+        if not active:
+            return {}
+        epoch,generation=self.epoch,self.mod_generation
+        async with self.mod_lock:
+            if generation!=self.mod_generation:
+                return {}
+            if key in self.mod_decisions:
+                return dict(decision=self.mod_decisions[key])
+            def allowed():
+                return (self.mod_active and self.mod_key==key and self.mod_ip==remote and self.epoch==epoch
+                        and self.db.cfg['enabled'] and self.clock()-self.last_time>=min(2,self.db.cfg['vote_cooldown_sec']))
+            if not allowed():
+                return {}
+            hp=battle.hp_stats(state['players'])
+            start=self.clock()
+            sig='|'.join(o.tag+':'+o.text for o in opts)
+            if shared:
+                sig='EVENT:'+shared.text+'|'+sig
+            item=Candidate(opts,sig,hp,start,epoch,shared.text if shared else '',
+                           shared.score if shared else 0,shared.kind if shared else 'neutral')
+            self.current,self.current_options,self.current_candidate=sig,opts,item
+            d=await self.run_engine(opts,hp,state,shared)
+            async with self.voting:
+                if not allowed():
+                    return {}
+                event=shared or next(o for o in opts if o.tag==d.choice)
+                names='、'.join(d.target_player_names)
+                message=f"{d.choice} {event.text or event.template_id}"+(' → '+names if names else '')
+                if event.category=='deus_level' and event.dynamic_score is not None:
+                    coins=battle.average_coins(state['players'])
+                    balance=f' · 人均硬币 {coins:.0f}' if coins is not None else ''
+                    message=f"{message[:60]} [动态 {event.dynamic_score:+.1f}{balance} · {event.node_summary}]"
+                message+=' '+d.comment
+                result=dict(vote_key=key,choice=d.choice,source=d.source,reason=d.reason,comment=d.comment,
+                            target_player_ids=d.target_player_ids,target_player_names=d.target_player_names,
+                            target_count=d.target_count,template_id=event.template_id,
+                            broadcast_text=' '.join(message.split())[:240] if self.db.cfg['mod_broadcast'] else '')
+                extra=dict(data_source='mod',map_name=state['map']['name'],**result)
+                await self._send(d.choice,d.source,d.reason+' '+d.comment,sig,opts,item,extra)
+                if self.mod_generation!=generation:
+                    return {}
+                if shared:
+                    self.engine._record_outcome(shared.tag,[shared])
+                    self.engine.last_choice=d.choice
+                self.mod_decisions[key]=result
+                if len(self.mod_decisions)>128:
+                    self.mod_decisions.pop(next(iter(self.mod_decisions)))
+                return dict(decision=result)
 
     async def irc(self,r,w):
         if len(self.clients)>=8:
@@ -229,7 +385,7 @@ class Host:
                 elif m:=re.match(r'JOIN\s+(#[A-Za-z0-9_]{1,64})',msg,re.I):
                     self.clients[w]=m[1]
                     self.joined.add(w)
-                    self.epoch+=1
+                    self.reset_mod_votes()
         except (OSError,ValueError,TimeoutError):
             pass
         finally:
@@ -239,20 +395,22 @@ class Host:
             w.close()
 
     def targets(self):
+        peer=self.mod_ip if self.mod_active else self.clients_ip
         return [(w,c) for w,c in self.clients.items() if not w.is_closing() and
-                (not self.clients_ip or w.get_extra_info('peername')[0]==self.clients_ip)]
+                (not peer or w.get_extra_info('peername')[0]==peer)]
 
-    async def vote(self,tag,source,reason,sig,options=None):
+    async def vote(self,tag,source,reason,sig,options=None,candidate=None):
         async with self.voting:
-            return await self._send(tag,source,reason,sig,options)
+            return await self._send(tag,source,reason,sig,options,candidate)
 
-    async def _send(self,tag,source,reason,sig,options):
+    async def _send(self,tag,source,reason,sig,options,candidate,extra=None):
         if tag not in TAGS:
             raise ValueError()
         details=options if options is not None else self.current_options
+        event=candidate or self.current_candidate
         self.epoch+=1
         targets=self.targets()
-        if not targets:
+        if not targets and not extra:
             return 0
         self.last_time=self.clock()
         self.sig=sig
@@ -267,22 +425,36 @@ class Host:
                 sent+=1
             except (TimeoutError,OSError):
                 w.close()
-        if sent and options:
+        if (sent or extra) and options:
             self.engine._record_outcome(tag,options)
-        self.history.appendleft(dict(time=time.strftime('%H:%M:%S'),choice=tag,source=source,reason=reason,
-                                     options=[dict(tag=o.tag,text=o.text,score=o.score,kind=o.kind) for o in details],
-                                     delivered=sent,revision=self.db.doc['revision']))
+        record=dict(time=time.strftime('%H:%M:%S'),choice=tag,source=source,reason=reason,
+                    data_source='ocr' if details else 'idle',event_title=event.event_title if event else '',
+                    event_score=event.event_score if event else 0,event_kind=event.event_kind if event else 'neutral',
+                    options=[dict(tag=o.tag,text=o.text,score=o.score,kind=o.kind,
+                                  **({'template_id':o.template_id} if o.template_id else {}),
+                                  **({'category':o.category} if o.category else {}),
+                                  **({'dynamic_score':o.dynamic_score} if o.category=='deus_level' and o.dynamic_score is not None else {}),
+                                  **({'node_summary':o.node_summary} if o.node_summary else {})) for o in details],
+                    delivered=sent,revision=self.db.doc['revision'])
+        if extra:
+            record.update(extra)
+        self.history.appendleft(record)
         return sent
 
     def options(self,lines,text,img_w=0,img_h=0):
-        return [classify_option(o.tag,o.text,*self.db.index) for o in parse_vote_options(lines,text,img_w,img_h)]
+        return self.frame_options(lines,text,img_w,img_h)[0]
+
+    def frame_options(self,lines,text,img_w=0,img_h=0):
+        options,title=parse_vote_frame(lines,text,img_w,img_h)
+        return ([classify_option(o.tag,o.text,*self.db.index) for o in options],
+                classify_option('EVENT',title,*self.db.index))
 
     def allowed(self,candidate):
         c=self.db.cfg
         now=self.clock()
         delta=now-self.last_time
         cooldown=c['vote_cooldown_sec']
-        return (candidate.epoch==self.epoch and now-candidate.start<8 and
+        return (not self.mod_active and candidate.epoch==self.epoch and now-candidate.start<8 and
                 c['enabled'] and bool(self.targets()) and delta>=cooldown and
                 not (delta<max(cooldown*3,40) and self.sig and duplicate(candidate.sig,self.sig)))
 
@@ -292,19 +464,30 @@ class Host:
         return self.pending_since + (1.2 if self.best.complete else 2.2)
 
     async def decide(self,lines,text,hp,start,epoch,img_w=0,img_h=0):
-        if epoch!=self.epoch:
+        if self.mod_active or epoch!=self.epoch:
             return
         self.text=text[:1500]
-        opts=self.options(lines,text,img_w,img_h)
+        opts,event=self.frame_options(lines,text,img_w,img_h)
         if len(opts)<self.db.cfg['min_options']:
             self.previous_sig=None
             if not self.db.cfg['enabled'] or not self.targets() or self.clock()-self.last_time<self.db.cfg['vote_cooldown_sec']:
                 self.clear_pending()
             return
         sig='|'.join(o.tag+':'+o.text for o in opts)
-        item=Candidate(opts,sig,hp,start,epoch)
+        if event.text:
+            sig='EVENT:'+event.text+'|'+sig
+        item=Candidate(opts,sig,hp,start,epoch,event.text,event.score,event.kind)
+        self.current_candidate=item
         self.current,self.current_options=sig,opts
         if not self.allowed(item):
+            # A dropped title may resemble the previous round's blank slots.
+            # Do not discard an already eligible, differently titled candidate.
+            if (self.best and self.best.event_title and not item.event_title
+                    and not any(o.text for o in opts) and self.allowed(self.best)):
+                self.previous_sig=None
+                if self.clock()>=self.deadline():
+                    await self.commit_candidate(self.best)
+                return
             self.clear_pending()
             return
         now=self.clock()
@@ -315,6 +498,8 @@ class Host:
         stable=item.complete and sig==self.previous_sig
         self.previous_sig=sig
         if stable:
+            if item.event_title and item.event_title==self.best.event_title:
+                item=self.best
             await self.commit_candidate(item)
         elif now>=self.deadline():
             await self.commit_candidate(self.best)
@@ -324,18 +509,29 @@ class Host:
         if not self.allowed(item):
             return
         opts,hp=item.options,item.hp
+        shared=VoteOption('EVENT',item.event_title,item.event_score,item.event_kind) if item.event_title else None
+        d=await self.run_engine(opts,hp,shared=shared)
+        if self.allowed(item) and not self.voting.locked():
+            await self.vote(d.choice,d.source,d.reason+' '+d.comment,item.sig,opts,item)
+
+    async def run_engine(self,opts,hp,state=None,shared=None):
         c=self.db.cfg
         key=self.db.doc['secret']
-        llm_cfg=(dict(enabled=True,model=c['model'],api_key=reveal(key).decode(),
-                      timeout_sec=c['timeout_sec'],base_url=c['base_url'])
-                 if c['llm_enabled'] and key else {})
-        engine=self.engine.fork(c['personality'],llm_cfg)
+        llm={}
+        if c['llm_enabled'] and key and (state or any(o.text for o in opts)):
+            try:
+                llm=dict(enabled=True,model=c['model'],api_key=reveal(key).decode(),
+                         timeout_sec=c['timeout_sec'],base_url=c['base_url'])
+            except Exception:
+                self.error='模型密钥不可用，已回退本地决策'
+        self.engine.decision_mode=c['decision_mode']
+        self.engine.multi_target_threshold=c['multi_target_threshold']
+        engine=self.engine.fork(c['personality'],llm,speech_templates=c['speech_templates'])
         try:
-            d=await asyncio.wait_for(asyncio.to_thread(engine.decide,opts,hp),min(5,c['timeout_sec']))
+            return await asyncio.wait_for(asyncio.to_thread(engine.decide,opts,hp,state,shared),min(5,c['timeout_sec']))
         except TimeoutError:
-            d=self.engine.fork(c['personality']).decide(opts,hp)
-        if self.allowed(item) and not self.voting.locked():
-            await self.vote(d.choice,d.source,d.reason+' '+d.comment,item.sig,opts)
+            fallback=self.engine.fork(c['personality'],speech_templates=c['speech_templates'])
+            return fallback.decide(opts,hp,state,shared)
 
     async def consume(self):
         while True:
@@ -357,7 +553,7 @@ class Host:
                             await self.commit_candidate(self.best)
                         continue
                 png,hp,start,epoch=job
-                if time.monotonic()-start>8 or epoch!=self.epoch:
+                if self.mod_active or time.monotonic()-start>8 or epoch!=self.epoch:
                     continue
                 result=await asyncio.to_thread(self.ocr.recognize_bytes,png)
                 if not result.get('ok'):
@@ -413,14 +609,17 @@ class Host:
         seq=data['seq']
         if data['session_id']!=self.session or type(seq)!=int or seq<=self.seq:
             raise web.HTTPConflict()
+        if self.mod_active:
+            self.seq,self.beat=seq,self.clock()
+            return web.json_response(self.summary(),status=202)
         if data.get('paused'):
             self.epoch+=1
         else:
             hp=data['hp_stats']
             bars=hp['bars']
-            if len(bars)!=4 or not all(type(b['ratio']) in (int,float) and 0<=b['ratio']<=1 and type(b['down'])==bool for b in bars):
+            if not isinstance(bars,list) or not 1<=len(bars)<=16 or not all(type(b['ratio']) in (int,float) and 0<=b['ratio']<=1 and type(b['down'])==bool for b in bars):
                 raise ValueError()
-            self.hp=summarize_hp(hp)[2]
+            self.hp=self.ocr_hp=summarize_hp(hp)[2]
             if data.get('image_b64'):
                 if data.get('ext')!='.png':
                     raise ValueError()
@@ -431,7 +630,7 @@ class Host:
                 self.jobs.put_nowait((png,hp,now,self.epoch))
                 self.frames+=1
         self.seq=seq
-        self.beat=now
+        self.beat=self.clock()
         return web.json_response(self.summary(),status=202)
 
     async def manage(self,r):
@@ -460,11 +659,15 @@ class Host:
             return web.json_response(dict(**data,revision=d.doc['revision']),status=status,headers={'ETag':f'"{d.doc["revision"]}"'})
         if m=='GET':
             if p=='status':
-                return ok(dict(**self.summary(),live=self.live,pin=self.pin,http=self.http_ok,language=self.ocr.language,
-                               frames=self.frames,hp=self.hp,text=self.text,history=list(self.history),warning=d.warning,
-                               paired=bool(d.doc['token']),age=round(now-self.beat) if self.beat else None))
+                return ok(dict(**self.summary(),**self.telemetry(),live=self.live,pin=self.pin,http=self.http_ok,language=self.ocr.language,
+                               frames=self.frames,hp=self.hp if self.mod_active else self.ocr_hp,
+                               text='' if self.mod_active else self.text,history=list(self.history),warning=d.warning,
+                               paired=bool(d.doc['token']),age=round(self.clock()-self.beat) if self.beat else None))
             if p=='config':
-                return ok(dict(config=d.cfg,has_key=bool(d.doc['secret']),live=self.live))
+                return ok(dict(config=d.cfg,has_key=bool(d.doc['secret']),live=self.live,
+                               default_speech_templates=DEFAULT_SPEECH_TEMPLATES))
+            if p=='templates':
+                return ok(dict(items=[dict(template_id=k,**v) for k,v in TEMPLATES.items()]))
             if p=='keywords':
                 terms=[t for t in d.doc['terms'].values() if r.query.get('q','').lower() in t['name'].lower()
                        and r.query.get('source',t['source'])==t['source']
@@ -473,8 +676,21 @@ class Host:
             if p.startswith('keywords/'):
                 return ok(dict(item=d.doc['terms'][p.split('/')[1]]))
             raise web.HTTPNotFound()
+        # Up to 4 × 50 × 120 Unicode characters, including JSON surrogate escapes.
+        if (m,p) in (('PATCH','config'),('POST','speech/preview')):
+            r=r.clone(client_max_size=320*1024)
         b=await body(r)
         if m=='POST':
+            if p=='speech/preview':
+                key=b['pool']
+                pools=normalize_speech(DEFAULT_SPEECH_TEMPLATES | {key:b['lines']})
+                ctx=dict(choice='#A',personality=d.cfg['personality'],map='正义堡垒',
+                         event={'good':'医疗用品','bad':'失血','neutral':'神秘事件','deus':'远征山道'}[key])
+                if key=='deus':
+                    ctx.update(map='混沌荒原',node_summary='无诅咒 · +硬币 · 奖励：攻速',dynamic_score=2.4)
+                elif key in ('good','bad'):
+                    ctx['targets']='精灵、矮人'
+                return ok(dict(comment=render_speech(key,pools,secrets.SystemRandom(),ctx)))
             if p=='pairings':
                 self.paircode=f'{secrets.randbelow(10**8):08d}'
                 self.expire=now+120
@@ -483,8 +699,17 @@ class Host:
             if p=='simulate':
                 if b.get('send'):
                     raise ValueError()
-                opts=self.options(None,b['text'])
-                return ok(dict(decision=vars(DirectorEngine(d.cfg['personality']).decide(opts,b.get('hp_stats')))))
+                state=b.get('game_state')
+                vote=b.get('vote') or (state or {}).get('vote') or b
+                if vote.get('options') or vote.get('tags'):
+                    opts,shared=self.mod_options(vote)
+                else:
+                    opts,title=self.frame_options(None,b['text'])
+                    shared=title if title.text else None
+                engine=DirectorEngine(d.cfg['personality'],decision_mode=d.cfg['decision_mode'],
+                                      multi_target_threshold=d.cfg['multi_target_threshold'],
+                                      speech_templates=d.cfg['speech_templates'])
+                return ok(dict(decision=vars(engine.decide(opts,b.get('hp_stats'),state,shared))))
             if p=='keywords/preview':
                 return ok(dict(result=d.terms('PATCH' if b.get('id') else 'POST',b.get('id'),b.get('draft',{}),b['text'])))
             if p=='vote':
@@ -526,4 +751,4 @@ class Host:
         else:
             raise web.HTTPNotFound()
         self.epoch+=1
-        return ok(dict(**result,hot_applied=True,pending=[k for k in NET[1:] if self.live.get(k)!=(d.cfg['bind_ip'],d.cfg[k])]),201 if 'id' in result else 200)
+        return ok(dict(**result,hot_applied=True,pending=[k for k in NET[1:] if self.requested.get(k)!=(d.cfg['bind_ip'],d.cfg[k])]),201 if 'id' in result else 200)

@@ -1,0 +1,11 @@
+mod = [
+    "mutitwitch"
+]
+
+package = [
+    "resource_packages/mutitwitch/mutitwitch"
+]
+
+lua = [
+    "scripts/mods/mutitwitch/*"
+]

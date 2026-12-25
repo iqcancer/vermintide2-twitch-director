@@ -40,7 +40,7 @@ internal sealed class MainForm:Form
     readonly CheckBox keep=new(){AutoSize=true,Text="退出时保留本次新装的根证书"};
     readonly ComboBox monitor=new(){DropDownStyle=ComboBoxStyle.DropDownList,Width=354};
     readonly Button start=Btn("连接并启动"), stop=Btn("还原并断开"), edit=Btn("调整框位置"),recover=Btn("检查 / 恢复残留");
-    readonly Label status=new(){AutoSize=false,Width=545,Height=102,ForeColor=Color.FromArgb(255,209,132)};
+    readonly Label status=new(){AutoSize=false,Width=545,Height=102,AutoEllipsis=true,ForeColor=Color.FromArgb(255,209,132)};
     readonly UserProxy proxy=new();
     readonly WindowsMachine machine=new();
     Broker? broker;
@@ -117,7 +117,7 @@ internal sealed class MainForm:Form
         if(monitor.SelectedIndex<0&&settings.ScreenId=="")monitor.SelectedItem=KeyOf(Screen.PrimaryScreen!);
     }
     Screen Selected()=>Screen.AllScreens.FirstOrDefault(x=>KeyOf(x)==monitor.Text)??throw new IOException("请选择有效显示器");
-    Box[] Boxes(string key)=>settings.Layouts.TryGetValue(key,out var a)&&a.Length==5?a:Box.Defaults();
+    Box[] Boxes(string key)=>settings.Layouts.TryGetValue(key,out var a)&&Box.ValidLayout(a)?a:Box.Defaults();
     void Changed(object? sender,EventArgs e)
     {
         if(IsHandleCreated)BeginInvoke(()=>{stale=true;Screens();status.Text="显示配置已变化，暂停采集。请重新选择显示器并调整框。";Enable();});
@@ -232,11 +232,20 @@ internal sealed class MainForm:Form
             {
                 var updated=settings with{ScreenId=key,Layouts=new(settings.Layouts){[key]=overlay.Result}};
                 updated.Save();settings=updated;revision++;stale=false;
-                status.Text="已保存并应用五框位置。";
+                status.Text=$"已保存并应用 {updated.Layouts[key].Length-1} 人布局。";
             }
             await Task.Delay(250);
         }
         finally{editing=false;gate.Release();}
+    }
+    internal static string Summary(Bar[] bars)
+    {
+        string Detail(int i)=>$"P{i+1} {bars[i].ratio:P0}";
+        if(bars.Length<=4)return "采集中 · "+string.Join("  ",Enumerable.Range(0,bars.Length).Select(Detail));
+        int danger=bars.Count(b=>b.down||b.ratio<.35);
+        var details=Enumerable.Range(0,Math.Min(4,bars.Length-1)).Select(Detail);
+        return $"采集中（{bars.Length}人） · 均血 {bars.Average(b=>b.ratio):P0} · 危 {danger}\n"+
+            string.Join("  ",details)+(bars.Length>5?"  …  ":"  ")+Detail(bars.Length-1);
     }
     async Task Pump(CancellationToken ct)
     {
@@ -260,7 +269,7 @@ internal sealed class MainForm:Form
                     await link!.Send(frame,revision,ct);
                     pausedAt=frame==null?Environment.TickCount64:-10000;
                 }
-                status.Text=link!.State+"\n"+(stale?"显示配置变化，请重新校准":frame==null?"等待游戏无边框全屏置前，已暂停采集":"采集中 · "+string.Join("  ",frame.Bars.Select((b,i)=>$"P{i+1} {b.ratio:P0}")));
+                status.Text=link!.State+"\n"+(stale?"显示配置变化，请重新校准":frame==null?"等待游戏无边框全屏置前，已暂停采集":Summary(frame.Bars));
                 delay=1200;
             }
             catch(OperationCanceledException)when(ct.IsCancellationRequested){break;}

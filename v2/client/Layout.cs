@@ -6,6 +6,9 @@ namespace DirectorClient;
 
 internal record Box(double X,double Y,double W,double H)
 {
+    internal const int MaxPlayers=16;
+    internal static bool ValidLayout(Box[]? layout)=>layout is {Length:>=2 and <=MaxPlayers+1} && layout.All(b=>
+        b is {X:>=0,Y:>=0,W:>0,H:>0} && b.X+b.W<=1.0000001 && b.Y+b.H<=1.0000001);
     internal static Box[] Defaults()=>[
         new(.30,.65,.40,.20), new(.0395,.1591,.0565,.0124),new(.0395,.3627,.0565,.0124),
         new(.0395,.5662,.0565,.0124),new(.3815,.9751,.2385,.0160)];
@@ -20,11 +23,13 @@ internal record Box(double X,double Y,double W,double H)
 
 internal sealed class Overlay : Form
 {
-    readonly Rectangle[] boxes;
-    readonly Box[] original;
-    readonly Stack<Rectangle[]> undo=new();
-    readonly string[] titles=["投票区","P1","P2","P3","P4 自身"];
+    Rectangle[] boxes;
+    Box[] original;
+    readonly Stack<(Box[] layout,int index)> undo=new();
+    readonly Button addMate,removeMate;
     int selected,drag;
+    internal int Selected=>selected;
+    internal string Title(int i)=>i==0?"投票区":i==boxes.Length-1?$"P{i} 自身":$"P{i}";
     Point anchor;
     Rectangle initial;
     int Grip=>Math.Max(6,DeviceDpi/14);
@@ -41,19 +46,25 @@ internal sealed class Overlay : Form
         DoubleBuffered=true;
         KeyPreview=true;
         Bounds=bounds;
+        if(!Box.ValidLayout(layout))throw new InvalidDataException("布局必须包含投票区和 1–16 根血条");
         original=layout;
         boxes=layout.Select(b=>b.Pixels(ClientRectangle)).ToArray();
         var bar=new FlowLayoutPanel{AutoSize=true,BackColor=Color.FromArgb(40,40,65),Location=new Point(12,12),Padding=new Padding(5)};
-        void Add(string name,Action a)
+        bar.MaximumSize=new Size(Math.Max(1,ClientSize.Width-24),0);
+        Button Add(string name,Action a)
         {
             var b=new Button{Text=name,AutoSize=true,TabStop=false,BackColor=Color.White,ForeColor=Color.Black};
             b.Click+=(_,_)=>a();
             bar.Controls.Add(b);
+            return b;
         }
         Add("保存 Enter",Accept);
         Add("取消 Esc",()=>DialogResult=DialogResult.Cancel);
-        Add("撤销",()=>{if(undo.TryPop(out var prev)){prev.CopyTo(boxes,0);Invalidate();}});
-        Add("还原默认",()=>{Remember();Box.Defaults().Select(b=>b.Pixels(ClientRectangle)).ToArray().CopyTo(boxes,0);Invalidate();});
+        addMate=Add("+ 队友框",AddTeammate);
+        removeMate=Add("− 删队友框",RemoveTeammate);
+        Add("撤销",Undo);
+        Add("还原默认",RestoreDefaults);
+        UpdateButtons();
         bar.Controls.Add(new Label{Text="内部拖动 · 边角缩放 · Tab 切换 · 方向键 1px / Shift 10px",ForeColor=Color.White,AutoSize=true,Padding=new Padding(6)});
         Controls.Add(bar);
     }
@@ -62,14 +73,72 @@ internal sealed class Overlay : Form
         if(boxes.Any(r=>!ClientRectangle.Contains(r)||r.Width<1||r.Height<1)) return;
         DialogResult=DialogResult.OK;
     }
-    void Remember()=>undo.Push((Rectangle[])boxes.Clone());
+    void Remember()=>undo.Push((Result,selected));
+    void UpdateButtons()
+    {
+        addMate.Enabled=boxes.Length<=Box.MaxPlayers;
+        removeMate.Enabled=boxes.Length>2;
+    }
+    void SetLayout(Box[] layout,int index)
+    {
+        original=layout;
+        boxes=layout.Select(b=>b.Pixels(ClientRectangle)).ToArray();
+        selected=index;
+        UpdateButtons();
+        Invalidate();
+    }
+    internal void Undo()
+    {
+        if(undo.TryPop(out var prev))SetLayout(prev.layout,prev.index);
+    }
+    internal void RestoreDefaults()
+    {
+        Remember();
+        SetLayout(Box.Defaults(),0);
+    }
+    internal void AddTeammate()
+    {
+        if(boxes.Length>Box.MaxPlayers)return;
+        Remember();
+        var layout=Result.ToList();
+        Box next=Box.Defaults()[1];
+        if(boxes.Length>2)
+        {
+            var r=boxes[^2];
+            int gap=Math.Max(Font.Height+12,r.Height);
+            int stride=gap+r.Height;
+            if(boxes.Length>3 && boxes[^3].X==r.X)
+                stride=Math.Max(stride,r.Top-boxes[^3].Top);
+            int y=r.Top+stride;
+            if(y+r.Height>ClientSize.Height)
+            {
+                int x=r.Right+gap;
+                if(x+r.Width>ClientSize.Width)x=Math.Max(0,r.Left-r.Width-gap);
+                r.X=x;
+                y=Math.Min(boxes[1].Top,ClientSize.Height-r.Height);
+            }
+            r.Y=y;
+            next=Box.From(r,ClientRectangle);
+        }
+        layout.Insert(layout.Count-1,next);
+        SetLayout(layout.ToArray(),layout.Count-2);
+    }
+    internal void RemoveTeammate()
+    {
+        if(boxes.Length<=2)return;
+        Remember();
+        int index=selected>0 && selected<boxes.Length-1?selected:boxes.Length-2;
+        var layout=Result.ToList();
+        layout.RemoveAt(index);
+        SetLayout(layout.ToArray(),Math.Min(index,layout.Count-2));
+    }
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        for(int i=0;i<5;i++)
+        for(int i=0;i<boxes.Length;i++)
         {
             var r=boxes[i];
-            var color=i==0?Color.Magenta:i==4?Color.Cyan:Color.Lime;
+            var color=i==0?Color.Magenta:i==boxes.Length-1?Color.Cyan:Color.Lime;
             using var pen=new Pen(color,i==selected?3:1);
             e.Graphics.DrawRectangle(pen,r);
             using var brush=new SolidBrush(color);
@@ -77,12 +146,12 @@ internal sealed class Overlay : Form
                 foreach(int x in new[]{r.Left,r.Left+r.Width/2,r.Right})
                 foreach(int y in new[]{r.Top,r.Bottom})
                     e.Graphics.FillRectangle(brush,x-Grip/2,y-Grip/2,Grip,Grip);
-            e.Graphics.DrawString($"{titles[i]}  {r.Width} × {r.Height}",Font,brush,r.Left,r.Top>Font.Height+8?r.Top-Font.Height-6:r.Bottom+4);
+            e.Graphics.DrawString($"{Title(i)}  {r.Width} × {r.Height}",Font,brush,r.Left,r.Top>Font.Height+8?r.Top-Font.Height-6:r.Bottom+4);
         }
     }
     (int index,int mode) Hit(Point p)
     {
-        foreach(int i in Enumerable.Range(0,5).OrderByDescending(i=>i==selected))
+        foreach(int i in Enumerable.Range(0,boxes.Length).OrderByDescending(i=>i==selected))
         {
             var r=boxes[i];
             if(!Rectangle.Inflate(r,Grip,Grip).Contains(p)) continue;
@@ -129,7 +198,8 @@ internal sealed class Overlay : Form
         var key=keyData&Keys.KeyCode;
         if(key==Keys.Enter){Accept();return true;}
         if(key==Keys.Escape){DialogResult=DialogResult.Cancel;return true;}
-        if(key==Keys.Tab){selected=(selected+1)%5;Invalidate();return true;}
+        if(drag!=0)return true;
+        if(key==Keys.Tab){selected=(selected+1)%boxes.Length;Invalidate();return true;}
         if(key is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
         {
             Remember();

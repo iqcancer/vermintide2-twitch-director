@@ -45,7 +45,7 @@ async def smoke():
         h=Host(Path(folder),'127.0.0.1',True)
         await h.start()
         try:
-            require(len(h.live)==3,h.error)
+            require(len(h.live)==4,h.error)
             ctx=ssl.create_default_context(cadata=h.der)
             async def tls():
                 return await asyncio.open_connection(*h.live['api_port'],ssl=ctx,server_hostname='api.twitch.tv')
@@ -109,6 +109,8 @@ async def smoke():
                 frame=dict(seq=1,session_id=data['session_id'],hp_stats={'bars':[dict(ratio=.9,down=False)]*4},ext='.png',image_b64=sample())
                 await request('POST',url+'v2/frame',202,frame,auth,pin)
                 await request('POST',url+'v2/frame',409,frame,auth,pin)
+                for bad in [[], {}, [dict(ratio=.9,down=False)]*17]:
+                    await request('POST',url+'v2/frame',422,dict(frame,seq=2,hp_stats=dict(bars=bad)),auth,pin)
                 try:
                     vote=await asyncio.wait_for(ir.readline(),18)
                 except TimeoutError:
@@ -119,8 +121,30 @@ async def smoke():
                 require([o['tag'] for o in details]==['#A','#B'] and all(o['text'] for o in details),details)
                 await request('POST',admin+'vote',b=dict(vote='#E'))
                 require((await ir.readline()).endswith(b'PRIVMSG #other :#E\r\n'),'manual')
+                direct='http://127.0.0.1:'+str(h.live['mod_port'][1])
+                secure='https://127.0.0.1:'+str(h.live['api_port'][1])
+                ping=await request('GET',direct+'/api/v2/mod/ping',head={})
+                require(ping['irc_port']==h.live['irc_port'][1] and ping['boot_id']==h.boot,ping)
+                for route in ('users?login=rat','streams?user_id=420'):
+                    async with s.get(direct+'/helix/'+route) as response:
+                        require(await response.read()==BODY,'HTTP Helix')
+                h.last_time-=60
+                report=dict(map=dict(name='末路堡垒',progress=.85),combat=dict(has_horde=True),
+                            players=[dict(player_id='p1',profile_index=1,perm_hp_ratio=.5)],
+                            vote=dict(vote_key='smoke',activated=True,options=[
+                                dict(tag='#A',template_id='twitch_health_regen'),
+                                dict(tag='#B',template_id='twitch_spawn_rat_ogre')]))
+                path='/api/v2/mod/state'
+                first=await request('POST',secure+path,200,report,{},pin)
+                require(first['decision']['choice']=='#B' and first['decision']['source']=='smart',first)
+                require((await ir.readline()).endswith(b'PRIVMSG #other :#B\r\n'),'mod IRC')
+                again=await request('POST',direct+path,200,report,{})
+                require(first==again and h.history[0]['data_source']=='mod','mod dedup')
+                iw.write(b'PING :once\r\n')
+                require(await ir.readline()==b'PONG :once\r\n','duplicate IRC')
+                require((await request('GET',admin+'status'))['templates_count']==50,'templates')
                 iw.close()
                 timing=await asyncio.to_thread(benchmark,h)
-                return 'PASS TLS/IRC/HTTPS/OCR '+h.ocr.language+' CRUD hot manual '+timing
+                return 'PASS TLS/IRC/HTTPS/OCR Mod HTTP+HTTPS '+h.ocr.language+' CRUD hot manual '+timing
         finally:
             await h.close()

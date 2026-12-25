@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
@@ -194,16 +195,56 @@ internal static class Checks
         using var form=new MainForm(new("","",8765,"",false,"",new()),true);
         using var overlay=new Overlay(s,Box.Defaults());
         Check(form.Handle!=0&&overlay.Handle!=0&&overlay.TopMost&&overlay.Result.Length==5,"WinForms");
+        Check(!Box.ValidLayout([Box.Defaults()[0]])&&!Box.ValidLayout(Enumerable.Repeat(Box.Defaults()[0],18).ToArray()),"layout limits");
+        foreach(int n in new[]{4,6,8,16})
+        {
+            while(overlay.Result.Length<n+1)overlay.AddTeammate();
+            var layout=overlay.Result;
+            Check(Box.ValidLayout(layout)&&layout.Length==n+1&&layout[^1]==Box.Defaults()[^1]&&
+                  overlay.Title(n)==$"P{n} 自身"&&overlay.Title(n-1)==$"P{n-1}","self always last");
+            Check(layout.All(box=>s.Contains(box.Pixels(s)))&&layout.Distinct().Count()==layout.Length,"in bounds");
+            if(n>4)Check(overlay.Selected==n-1&&layout[4].Y>layout[3].Y,"select new ally");
+            if(n>=8)Check(layout[6].X>layout[3].X,"wrap right");
+            var local=layout[n-1].Pixels(new Rectangle(Point.Empty,s.Size));
+            Check(Overlay.Adjust(local,10,8,2,s.Size,false).Width==local.Width+8,"resize teammate");
+            var cfg=new Settings("","",8765,"",false,"test",new(){["test"]=layout});
+            var copy=JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(cfg))!;
+            Check(copy.Layouts["test"].SequenceEqual(layout),"settings round trip");
+            var bars=Enumerable.Repeat(new Bar(.9,false),n).ToArray();
+            bars[0]=new Bar(.2,true);
+            string summary=MainForm.Summary(bars);
+            Check(summary.Contains($"P{n} ")&&(n<=4||summary.Contains($"{n}人")&&summary.Contains("危 1")),"HP summary");
+            overlay.RemoveTeammate();
+            Check(overlay.Result.Length==n&&overlay.Result[^1]==layout[^1],"remove teammate");
+            overlay.Undo();
+            Check(overlay.Result.SequenceEqual(layout),"undo removal");
+        }
+        overlay.AddTeammate();
+        Check(overlay.Result.Length==Box.MaxPlayers+1,"cap");
+        overlay.RestoreDefaults();
+        Check(overlay.Result.SequenceEqual(Box.Defaults()),"reset to four");
+        overlay.Undo();
+        Check(overlay.Result.Length==Box.MaxPlayers+1,"undo reset");
+        for(int i=0;i<Box.MaxPlayers;i++)overlay.RemoveTeammate();
+        Check(overlay.Result.SequenceEqual(new[]{Box.Defaults()[0],Box.Defaults()[^1]})&&overlay.Title(1)=="P1 自身","solo");
+        overlay.AddTeammate();
+        Check(overlay.Result[1]==Box.Defaults()[1],"first ally");
+        overlay.Undo();
+        Check(overlay.Result.Length==2,"undo add");
     }
     internal static async Task Interop(int port,string pin,string code)
     {
-        using var link=new Link("127.0.0.1",port,pin,true);
         using var cts=new CancellationTokenSource(10000);
         var ct=cts.Token;
-        await link.Certificate(ct);
-        await link.Login(code,"",ct);
-        await link.Send(new Frame(Enumerable.Repeat(new Bar(.85,false),4).ToArray(),null,0),1,ct);
-        Check(link.State.Length>0,"cross-language session");
+        string token="";
+        foreach(int n in new[]{1,4,6,8,16})
+        {
+            using var link=new Link("127.0.0.1",port,pin,true);
+            await link.Certificate(ct);
+            token=await link.Login(token==""?code:"",token,ct);
+            await link.Send(new Frame(Enumerable.Repeat(new Bar(.85,false),n).ToArray(),null,0),n,ct);
+            Check(link.State.Length>0,$"cross-language session {n}");
+        }
     }
     internal static int Run(string file,Func<Task>? extra)
     {

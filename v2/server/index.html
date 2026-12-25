@@ -3,6 +3,7 @@
 <nav><button id="dash">现场</button><button id="words">关键词典</button><button id="prefs">服务设置</button><button id="reload">重新加载</button></nav>
 <div id="notice" role="alert"></div>
 <section id="show">
+<article id="battle"><div class="line"><h2>实时战局</h2><b id="source">等待上报</b></div><div id="mapInfo"></div><div id="combatInfo"></div><div id="players"></div><p id="modAddress"></p></article>
 <article><h2>游戏连接</h2><div id="stats"></div><h3>手动投票</h3><div id="votes"></div><p id="hp"></p><pre id="ocr"></pre></article>
 <article><h2>配对游戏机</h2><p id="address"></p><code id="pin"></code><p><button id="pair">生成 120 秒配对码</button><button id="revoke">撤销配对</button></p><b id="code"></b></article>
 <article><h2>最近决策</h2><div id="log"></div></article>
@@ -12,7 +13,28 @@
 <input id="weight" type="number" min="1" max="10" value="3"><label><input id="enabled" type="checkbox" checked>启用</label>
 <input id="note" placeholder="备注" maxlength="256"><button id="save">保存</button><button id="clear">清空</button><p>
 <input id="test" placeholder="输入测试文本"><button id="preview">预览评分</button></p><pre id="result"></pre></article>
+<article><details id="templates"><summary>底层模板词典（<span id="templateCount">50</span> 条）</summary>
+<p>Mod 直读优先使用已启用的同 ID 词条，否则使用原生模板分值。中文和英文词条用于 OCR 与未知模板。荒原路线另按节点计算。</p>
+<input id="templateFilter" placeholder="搜索名称、效果或模板 ID"><div id="templateList"></div></details></article>
 <article><input id="filter" placeholder="查找名称或备注"><select id="scope"><option value="">全部</option><option value="custom">自定义</option><option value="builtin">内置</option><option value="off">已禁用</option></select><div id="table"></div></article></section>
-<section hidden id="settings"><article><h2>导演策略与监听</h2><div id="fields"></div><p>管理页固定 127.0.0.1:8766。游戏使用 443 和 6667。更改地址或端口需单独应用，可能断开 IRC。</p>
+<section hidden id="settings"><article><h2>导演策略与监听</h2><div id="fields"></div><p>管理页固定 127.0.0.1:8766。游戏使用 443 和 6667。Mod 直连接口为局域网明文 HTTP，无配对验证，请仅在可信私网使用。更改地址或端口需单独应用，可能断开 IRC。</p>
 <button id="config">保存设置</button><button id="apply">应用监听变更</button></article>
-<article><h2>可选纯文本模型</h2><p>先保存 HTTPS 地址，再保存密钥。变更地址会清除旧密钥。只发送文字及血量摘要，可能产生费用。</p><input type="password" id="secret" autocomplete="off"><button id="key">保存密钥</button><button id="erase">删除密钥</button></article></section></main><script src="/app.js"></script></html>
+<article id="speech" hidden>
+<h2>导演发言台词模板（规则模式）</h2>
+<p>一行一句，随机抽取。每组最多 50 句，每句最多 120 字。空行忽略，整组留空使用默认台词。发言最多 100 字。</p>
+<p>可选占位符　<code>{event} {choice} {targets} {map} {node_summary} {dynamic_score} {personality}</code></p>
+<div class="speech-grid">
+<label>发福利 / 救场<textarea id="speech-good" rows="4" placeholder="留空使用默认救场台词"></textarea></label>
+<label>搞事 / 增压<textarea id="speech-bad" rows="4" placeholder="留空使用默认增压台词"></textarea></label>
+<label>中性 / 随机<textarea id="speech-neutral" rows="4" placeholder="留空使用默认中性台词"></textarea></label>
+<label>荒原选图<textarea id="speech-deus" rows="4" placeholder="留空使用默认指路台词"></textarea></label>
+</div>
+<div class="speech-actions">
+<button id="saveSpeech">保存台词模板</button>
+<label>预览分组 <select id="speechPool"><option value="good">发福利 / 救场</option><option value="bad">搞事 / 增压</option><option value="neutral">中性 / 随机</option><option value="deus">荒原选图</option></select></label>
+<button id="previewSpeech">抽一句预览</button>
+<button id="resetSpeech">恢复默认台词</button>
+</div>
+<output id="speechPreview" aria-live="polite">预览使用示例战局，不会发送到游戏。模型正常回复时使用模型台词。</output>
+</article>
+<article><h2>可选纯文本模型</h2><p>先保存 HTTPS 地址，再保存密钥。变更地址会清除旧密钥。会发送文字、玩家 ID 与名字、血量、道具、增益、地图与战况，可能产生费用。</p><input type="password" id="secret" autocomplete="off"><button id="key">保存密钥</button><button id="erase">删除密钥</button></article></section></main><script src="/app.js"></script></html>

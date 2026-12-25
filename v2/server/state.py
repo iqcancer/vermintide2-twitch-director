@@ -1,11 +1,12 @@
 import copy, datetime, hashlib, ipaddress, json, os, re, secrets, ssl, uuid
 from pathlib import Path
 import win32crypt
+from templates import lookup
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization as ser
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from director import _GOOD_KEYWORDS, _BAD_KEYWORDS, PREVIOUS_SEED, classify_option
+from director import _GOOD_KEYWORDS, _BAD_KEYWORDS, PREVIOUS_SEED, DEFAULT_SPEECH_TEMPLATES, classify_option, match_key
 
 def protect(b):
     return win32crypt.CryptProtectData(b, None, None, None, None, 1).hex()
@@ -113,7 +114,7 @@ def merge_builtins(doc):
         if key in BASE and table.get(key, {}).get('source') == 'builtin':
             table.pop(key)
     doc['hidden_builtin_ids'] = sorted(hidden)
-    names = {clean(row['name']) for row in table.values()}
+    names = {match_key(row['name']) for row in table.values()}
     for key, default in BASE.items():
         if key in hidden:
             continue
@@ -121,14 +122,14 @@ def merge_builtins(doc):
             if key in OLD_BASE and table[key] == OLD_BASE[key] and default != OLD_BASE[key]:
                 table[key] = default.copy()
             continue
-        name = clean(default['name'])
+        name = match_key(default['name'])
         if name not in names:
             table[key] = default.copy()
             names.add(name)
 
 def compile_terms(table):
     seen = set()
-    good, bad = [], []
+    active = {}
     for row in table.values():
         name = row['name']
         if not (type(name)==str and 1<=len(name.strip())<=64 and type(row['weight'])==int
@@ -140,23 +141,60 @@ def compile_terms(table):
         if word in seen:
             raise FileExistsError('名称重复，请编辑原词条')
         seen.add(word)
-        if row['enabled']:
-            if row['polarity']=='good':
-                good.append((word,row['weight']))
-            else:
-                bad.append((word,-row['weight']))
-    return good,bad
+        # Validation uses legacy identity. Only the runtime index folds OCR
+        # variants, preferring custom over edited over factory definitions.
+        key = match_key(word)
+        if row['enabled'] and key:
+            priority = (row.get('source') != 'builtin', row != BASE.get(row.get('id')), word == key)
+            if key not in active or priority > active[key][0]:
+                weight = row['weight'] if row['polarity']=='good' else -row['weight']
+                active[key] = priority, weight
+    return ([(k,w) for k,(_,w) in active.items() if w>0],
+            [(k,w) for k,(_,w) in active.items() if w<0])
+
+def upgrade_config(config):
+    pools = config.get('speech_templates',{})
+    if isinstance(pools,dict):
+        # Do not mutate the old document while validating a shallow copy.
+        config['speech_templates'] = copy.deepcopy(DEFAULT_SPEECH_TEMPLATES | pools)
+    config.setdefault('decision_mode','smart')
+    config.setdefault('multi_target_threshold',7)
+    config.setdefault('mod_broadcast',True)
+    # Old installations may already be using 8767 for another listener.
+    used = {config[k] for k in ('api_port','irc_port','ingest_port')}
+    config.setdefault('mod_port',next(port for port in range(8767,8771) if port not in used))
+    return config
+
+def normalize_speech(pools):
+    if not isinstance(pools,dict) or pools.keys()!=DEFAULT_SPEECH_TEMPLATES.keys():
+        raise ValueError('台词模板需要四个分组')
+    result = {}
+    for key,lines in pools.items():
+        if not isinstance(lines,list) or len(lines)>50:
+            raise ValueError('每组最多 50 条台词')
+        result[key] = []
+        for line in lines:
+            if not isinstance(line,str) or any(ord(ch)<32 for ch in line):
+                raise ValueError('台词必须为不含控制字符的文本')
+            line = line.strip()
+            if len(line)>120:
+                raise ValueError('每条台词最多 120 字')
+            if line:
+                result[key].append(line)
+    return result
 
 def validate(c):
+    c['speech_templates'] = normalize_speech(c.get('speech_templates'))
     limits = dict(api_port=(1,65535),irc_port=(1,65535),ingest_port=(1,65535),
-                  vote_repeat=(1,5),min_options=(2,5),vote_cooldown_sec=(2,300),timeout_sec=(1,15))
+                  mod_port=(1,65535),multi_target_threshold=(5,16),
+                  vote_repeat=(1,5),min_options=(2,8),vote_cooldown_sec=(2,300),timeout_sec=(1,15))
     for key, (lo, hi) in limits.items():
         if type(c[key])!=int or not lo<=c[key]<=hi:
             raise ValueError(f'{key} 范围 {lo}–{hi}')
-    if len({c['api_port'],c['irc_port'],c['ingest_port'],8766})!=4 or not private(c['bind_ip']):
+    if len({c['api_port'],c['irc_port'],c['ingest_port'],c['mod_port'],8766})!=5 or not private(c['bind_ip']):
         raise ValueError('仅支持私网 IPv4，端口不得重复')
     if c['personality'] not in ['mischievous','merciful','cruel','chaos'] or any(
-            type(c[k])!=bool for k in ['enabled','llm_enabled']):
+            type(c[k])!=bool for k in ['enabled','llm_enabled','mod_broadcast']) or c['decision_mode'] not in ('smart','classic'):
         raise ValueError('无效策略')
     if not all(type(c[k])==str and len(c[k])<=512 for k in ['base_url','model']):
         raise ValueError('模型配置无效')
@@ -174,7 +212,7 @@ class Store:
                     doc = json.loads(path.read_text('utf8'))
                     if doc['schema']!=2:
                         raise RuntimeError('不支持此版本的配置')
-                    validate(doc['config'])
+                    validate(upgrade_config(doc['config'].copy()))
                     compile_terms(doc['terms'])
                     break
                 except (OSError,ValueError,KeyError,TypeError):
@@ -185,9 +223,12 @@ class Store:
             config = dict(bind_ip=ip,api_port=443,irc_port=6667,ingest_port=8765,vote_repeat=1,
                           enabled=True,personality='mischievous',min_options=2,vote_cooldown_sec=12,
                           llm_enabled=False,base_url='',model='',timeout_sec=5)
+            validate(upgrade_config(config))
             doc = dict(schema=2,revision=1,config=config,terms=copy.deepcopy(BASE),hidden_builtin_ids=[],secret='',token='')
             save(self.path,doc)
         merged = copy.deepcopy(doc)
+        upgrade_config(merged['config'])
+        validate(merged['config'])
         merge_builtins(merged)
         if merged != doc:
             compile_terms(merged['terms'])
@@ -243,6 +284,8 @@ class Store:
             d=copy.deepcopy(self.doc)
             if patch:
                 edit(d)
-            return vars(classify_option('#A',preview,*compile_terms(d['terms'])))
+            key_name = match_key(preview)
+            tid = key_name if lookup(key_name) or key_name.startswith('twitch_') else ''
+            return vars(classify_option('#A',preview,*compile_terms(d['terms']),template_id=tid))
         self.change(edit)
         return key
